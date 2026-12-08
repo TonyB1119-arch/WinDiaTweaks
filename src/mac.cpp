@@ -183,7 +183,7 @@ static const LightColors kZoom{0xFF28C840, 0xFF12AC28, 0xFF006500};
 
 struct Light {
     winrt::weak_ref<muxc::Button> button;
-    winrt::weak_ref<muxsh::Ellipse> dot;
+    winrt::weak_ref<muxc::Border> dot;  // a 12 px round border (the same kind of element Dia draws its own buttons with)
     winrt::weak_ref<muxsh::Path> glyph;
     LightColors colors;
 };
@@ -245,8 +245,8 @@ static void PaintLights(Lights& s) try {  // (also runs from pointer events: not
             };
             fill = dim(fill);
         }
-        dot.Fill(Solid(fill));
-        dot.Stroke(Solid(stroke));
+        dot.Background(Solid(fill));
+        dot.BorderBrush(Solid(stroke));
         auto gb = Solid(l.colors.glyph);
         bool solid = &l == &s.l[2];  // (zoom's triangles are filled; the other two are lines)
         muxm::Brush none{nullptr};
@@ -254,7 +254,12 @@ static void PaintLights(Lights& s) try {  // (also runs from pointer events: not
         glyph.Fill(solid ? muxm::Brush(gb) : none);
         glyph.Opacity(s.hover ? 1.0 : 0.0);
     }
+} catch (winrt::hresult_error const& e) {
+    static thread_local bool told = false;
+    if (!told) told = true, Log("mac: window buttons couldn't be colored (0x%08lx)", (unsigned long)e.code());
 } catch (...) {
+    static thread_local bool told = false;
+    if (!told) told = true, Log("mac: window buttons couldn't be colored");
 }
 
 static void RepaintAll() {
@@ -286,10 +291,14 @@ static muxc::StackPanel MakeLights(Lights& s) {
         muxc::Grid g;
         g.Width(kLight);
         g.Height(kLight);
-        muxsh::Ellipse dot;
+        muxc::Border dot;
+        dot.Name(L"diatweaksMacLight");
         dot.Width(kLight);
         dot.Height(kLight);
-        dot.StrokeThickness(0.5);
+        dot.CornerRadius({kLight / 2, kLight / 2, kLight / 2, kLight / 2});
+        dot.BorderThickness({0.5, 0.5, 0.5, 0.5});
+        dot.Background(Solid(colors[i]->fill));  // (colored from the start; PaintLights keeps it right)
+        dot.BorderBrush(Solid(colors[i]->stroke));
         g.Children().Append(dot);
         auto glyph = LoadXaml(kGlyphXaml[i]).try_as<muxsh::Path>();
         if (!glyph) glyph = muxsh::Path();
@@ -423,7 +432,7 @@ static bool LightsOnScreen(Lights& s) {
     try {
         auto p = s.panel.get();
         auto dot = s.l[0].dot.get();
-        if (!p || !dot || dot.ActualWidth() < 1 || !Shown(p) || !p.XamlRoot()) return false;
+        if (!p || !dot || dot.ActualWidth() < 1 || !dot.Background() || !Shown(p) || !p.XamlRoot()) return false;
         auto at = dot.TransformToVisual(nullptr).TransformPoint({0, 0});
         auto sz = p.XamlRoot().Size();
         return at.X >= 0 && at.Y >= 0 && at.X + 12 <= sz.Width && at.Y + 12 <= sz.Height;
@@ -477,7 +486,7 @@ static void UpdateLights() {
         bool inactive = hwnd && fgRoot != hwnd && fg != hwnd;
         bool dark = header.ActualTheme() == mux::ElementTheme::Dark;
         auto dot = s->l[0].dot.get();
-        if (inactive != s->inactive || dark != s->dark || !dot || !dot.Fill()) {
+        if (inactive != s->inactive || dark != s->dark || !dot || !dot.Background()) {
             s->inactive = inactive, s->dark = dark;
             PaintLights(*s);
         }
@@ -1133,6 +1142,26 @@ static comp::CompositionPathGeometry PathGeometry(const comp::Compositor& c, con
     return c.CreatePathGeometry(comp::CompositionPath(src.as<winrt::Windows::Graphics::IGeometrySource2D>()));
 }
 
+// Everything except the four corner slivers between a rectangle and its smooth rounded shape (at x,y in
+// the parent's coordinates). As a clip on a popup window's root it trims Windows' frosted backdrop to the
+// smooth corners too, and leaves the shadow around the popup alone.
+static winrt::com_ptr<ID2D1Geometry> CornerCut(float x, float y, float w, float h, Radii r) {
+    auto f = D2D();
+    auto shape = SquirclePath(w, h, r);
+    if (!f || !shape) return nullptr;
+    winrt::com_ptr<ID2D1TransformedGeometry> moved;
+    if (FAILED(f->CreateTransformedGeometry(shape.get(), D2D1::Matrix3x2F::Translation(x, y), moved.put()))) return nullptr;
+    winrt::com_ptr<ID2D1RectangleGeometry> all, box;
+    if (FAILED(f->CreateRectangleGeometry(D2D1::RectF(-20000, -20000, 20000, 20000), all.put())) ||
+        FAILED(f->CreateRectangleGeometry(D2D1::RectF(x, y, x + w, y + h), box.put())))
+        return nullptr;
+    // Alternate fill: outside the box 1 layer (kept), inside the smooth shape 3 (kept), corner slivers 2 (cut).
+    ID2D1Geometry* parts[3] = {all.get(), box.get(), moved.get()};
+    winrt::com_ptr<ID2D1GeometryGroup> group;
+    if (FAILED(f->CreateGeometryGroup(D2D1_FILL_MODE_ALTERNATE, parts, 3, group.put()))) return nullptr;
+    return group.as<ID2D1Geometry>();
+}
+
 // What an element draws with: its corner radii, and its outline (if it has an even one).
 static bool ReadShape(const mux::DependencyObject& d, Radii& r, mux::DependencyProperty& brushDp, double& thick) {
     mux::CornerRadius cr{};
@@ -1385,8 +1414,13 @@ struct StyledPopup {
     winrt::weak_ref<muxc::Primitives::Popup> popup;
     winrt::weak_ref<mux::FrameworkElement> surface;
     wf::IInspectable savedBg{nullptr};
+    winrt::weak_ref<muxc::Border> innerBg;
+    wf::IInspectable savedInnerBg{nullptr};
     bool backdrop = false;
     std::vector<std::pair<winrt::weak_ref<muxc::Border>, int64_t>> watched;  // (text box borders kept flat)
+    comp::Visual windowRoot{nullptr};  // a windowed popup's top visual, clipped to the smooth corners
+    float cutX = -1, cutY = -1, cutW = -1, cutH = -1;
+    bool visited = false;  // open in this pass (a closed popup's window may be new when it opens again)
 };
 static thread_local std::vector<StyledPopup> t_popups;
 static const double kPopupRadius = 14;
@@ -1408,19 +1442,20 @@ static bool Has(const std::wstring& hay, const wchar_t* needle) {
     return a.find(b) != std::wstring::npos;
 }
 
-// The element that paints the popup's background: the first filled one about as big as the popup.
+// The popup's shape: Dia's own cards are a Border named "Card" (tab search, tab previews; their frosted
+// background is inside them); otherwise the outermost rounded element about as big as the popup
+// (FlyoutPresenter, MenuFlyoutPresenter).
 static mux::FrameworkElement PopupSurface(const mux::FrameworkElement& child) {
-    double w = child.ActualWidth();
+    if (auto card = Named(child, L"Card")) return card;
+    double w = child.ActualWidth(), h = child.ActualHeight();
     return FindIn(child, [&](const mux::DependencyObject& d) {
                auto fe = d.try_as<mux::FrameworkElement>();
-               if (!fe || fe.ActualWidth() < 40 || fe.ActualWidth() < 0.85 * w) return false;
-               muxm::Brush bg{nullptr};
-               if (auto x = d.try_as<muxc::Border>()) bg = x.Background();
-               else if (auto x = d.try_as<muxc::Control>()) bg = x.Background();
-               else if (auto x = d.try_as<muxc::Panel>()) bg = x.Background();
-               if (!bg) return false;
-               if (auto sc = bg.try_as<muxm::SolidColorBrush>()) return sc.Color().A * sc.Opacity() > 5;
-               return true;  // (acrylic or another brush)
+               if (!fe || fe.ActualWidth() < 40 || fe.ActualWidth() < 0.85 * w || fe.ActualHeight() < 0.85 * h) return false;
+               mux::CornerRadius cr{};
+               if (auto x = d.try_as<muxc::Border>()) cr = x.CornerRadius();
+               else if (auto x = d.try_as<muxc::Control>()) cr = x.CornerRadius();
+               else if (auto x = d.try_as<muxc::Grid>()) cr = x.CornerRadius();
+               return cr.TopLeft > 0;
            })
         .try_as<mux::FrameworkElement>();
 }
@@ -1455,6 +1490,8 @@ static void FlattenTextBoxes(StyledPopup& sp, const mux::FrameworkElement& child
     });
 }
 
+static void ForgetWindowCut(StyledPopup& sp);
+
 static void Unstyle(StyledPopup& sp) {
     try {
         if (auto s = sp.surface.get(); s && sp.backdrop) {
@@ -1462,10 +1499,12 @@ static void Unstyle(StyledPopup& sp) {
             else if (auto c = s.try_as<muxc::Control>()) c.Background(sp.savedBg.try_as<muxm::Brush>());
             else if (auto p = s.try_as<muxc::Panel>()) p.Background(sp.savedBg.try_as<muxm::Brush>());
         }
+        if (auto b = sp.innerBg.get()) b.Background(sp.savedInnerBg.try_as<muxm::Brush>());
         for (auto& [w, tok] : sp.watched)
             if (auto b = w.get()) b.UnregisterPropertyChangedCallback(muxc::Border::BorderThicknessProperty(), tok);
     } catch (...) {
     }
+    ForgetWindowCut(sp);
 }
 
 static muxm::Brush SurfaceBrush(const mux::FrameworkElement& s) {
@@ -1483,11 +1522,27 @@ static void SetSurfaceBrush(const mux::FrameworkElement& s, const muxm::Brush& b
 // Blur what's behind the popup (the downloads list): Windows' acrylic behind a see-through background.
 static void BlurBehind(StyledPopup& sp, const muxc::Primitives::Popup& popup, const mux::FrameworkElement& surface) {
     auto old = SurfaceBrush(surface);
-    auto sc = old.try_as<muxm::SolidColorBrush>();
-    if (!sc) return;  // (already acrylic or something else: leave it)
-    auto c = sc.Color();
+    Color c{};
+    if (auto sc = old.try_as<muxm::SolidColorBrush>()) c = sc.Color();
+    else if (auto ac = old.try_as<muxm::AcrylicBrush>()) c = ac.TintColor();  // (Dia's: acrylic, but over the web page
+    else return;                                                               //  it has nothing it can blur)
     sp.savedBg = old;
     sp.backdrop = true;
+    // The same brush sits on the presenter's inner border too: make that see-through as well.
+    FindIn(surface, [&](const mux::DependencyObject& d) {
+        auto b = d.try_as<muxc::Border>();
+        if (b && b != surface && b.Background().try_as<muxm::AcrylicBrush>()) {
+            if (!sp.innerBg.get()) sp.innerBg = winrt::make_weak(b), sp.savedInnerBg = b.Background();
+            b.Background(muxm::SolidColorBrush(Color{0, 0, 0, 0}));
+        }
+        return false;
+    });
+    // A popup inside Dia's window sits over the page's own window, which no XAML blur can reach: from the
+    // next opening on it gets a window of its own, where Windows' acrylic blurs whatever is behind it.
+    try {
+        if (popup.ShouldConstrainToRootBounds()) popup.ShouldConstrainToRootBounds(false);
+    } catch (...) {
+    }
     try {
         if (!popup.ShouldConstrainToRootBounds()) {  // its own window: the system's acrylic behind it
             popup.SystemBackdrop(muxm::DesktopAcrylicBackdrop());
@@ -1502,6 +1557,59 @@ static void BlurBehind(StyledPopup& sp, const muxc::Primitives::Popup& popup, co
     acrylic.TintLuminosityOpacity(0.85);
     acrylic.FallbackColor(c);
     SetSurfaceBrush(surface, acrylic);
+}
+
+// A popup in a window of its own (menus, the tab search, downloads): Windows paints a frosted backdrop
+// behind its whole window with its own (smaller, plain) corners, so trimming only the popup's surface
+// would leave that backdrop showing at the corners. Clip the window's top visual the same way instead.
+// If the top visual can't be reached, the surface keeps Windows' corner size so nothing shows behind it.
+static void ForgetWindowCut(StyledPopup& sp) {
+    try {
+        if (sp.windowRoot) sp.windowRoot.Clip(nullptr);
+    } catch (...) {
+    }
+    sp.windowRoot = nullptr;
+    sp.cutX = sp.cutY = sp.cutW = sp.cutH = -1;
+}
+
+static void CutWindowCorners(StyledPopup& sp, const mux::FrameworkElement& child, const mux::FrameworkElement& surface) {
+    if (!MacOn(L"macSmoothCorners")) return ForgetWindowCut(sp);
+    if (!sp.windowRoot) {
+        comp::Visual top{nullptr};
+        try {
+            for (comp::Visual v = ECP::GetElementVisual(child); v; v = v.Parent()) top = v;
+        } catch (...) {
+        }
+        if (!top || top == ECP::GetElementVisual(child)) {
+            static thread_local bool told = false;
+            if (!told) told = true, Log("mac: popup windows: top visual not reachable; using Windows' corner size");
+            SetRadius(surface, 8);
+            return;
+        }
+        sp.windowRoot = top;
+    }
+    Radii r;
+    mux::DependencyProperty dp{nullptr};
+    double thick = 0;
+    if (!ReadShape(surface, r, dp, thick) || r.Max() <= 0) return;
+    // Where the surface is in the popup window: inside the popup's content, plus where the content sits
+    // in the window (its visuals' offsets up to the top).
+    auto at = surface.TransformToVisual(child).TransformPoint({0, 0});
+    try {
+        auto top = sp.windowRoot;
+        for (comp::Visual v = ECP::GetElementVisual(child); v && v != top; v = v.Parent()) {
+            auto o = v.Offset();
+            at.X += o.x, at.Y += o.y;
+        }
+    } catch (...) {
+    }
+    float x = (float)at.X, y = (float)at.Y, w = (float)surface.ActualWidth(), h = (float)surface.ActualHeight();
+    if (x == sp.cutX && y == sp.cutY && w == sp.cutW && h == sp.cutH) return;  // (unchanged since last time)
+    auto geo = CornerCut(x, y, w, h, r);
+    if (!geo) return;
+    auto c = sp.windowRoot.Compositor();
+    sp.windowRoot.Clip(c.CreateGeometricClip(PathGeometry(c, geo)));
+    sp.cutX = x, sp.cutY = y, sp.cutW = w, sp.cutH = h;
 }
 
 static std::vector<mux::XamlRoot> OurRoots() {
@@ -1521,6 +1629,7 @@ static void UpdatePopups() {
         t_popups.clear();
         return;
     }
+    for (auto& p : t_popups) p.visited = false;
     for (auto& root : OurRoots()) {
         winrt::Windows::Foundation::Collections::IVectorView<muxc::Primitives::Popup> pops{nullptr};
         try {
@@ -1531,10 +1640,15 @@ static void UpdatePopups() {
         for (auto const& popup : pops) {
             auto child = popup.Child().try_as<mux::FrameworkElement>();
             if (!child || child.ActualWidth() < 40) continue;
-            bool seen = false;
+            StyledPopup* seen = nullptr;
             for (auto& p : t_popups)
-                if (p.popup.get() == popup) seen = true;
-            if (seen) continue;
+                if (p.popup.get() == popup) seen = &p;
+            if (seen) {
+                seen->visited = true;
+                if (auto surf = seen->surface.get(); surf && !popup.ShouldConstrainToRootBounds())
+                    CutWindowCorners(*seen, child, surf);
+                continue;
+            }
             std::wstring text = TextOf(child);
             bool isMenu = (bool)FindIn(child, [](const mux::DependencyObject& d) { return (bool)d.try_as<muxc::MenuFlyoutPresenter>(); });
             bool preview = (bool)Named(child, L"ActionsRow") || (bool)Named(child, L"TitleText");  // (Dia's tab hover card)
@@ -1553,11 +1667,21 @@ static void UpdatePopups() {
                 SetRadius(surface, r);
                 if (MacOn(L"macSmoothCorners")) Smooth(surface);
                 if (kind == L"downloads") BlurBehind(sp, popup, surface);
+                if (!popup.ShouldConstrainToRootBounds()) CutWindowCorners(sp, child, surface);
             }
             if (kind == L"tab search") FlattenTextBoxes(sp, child);
+            if (kind == L"tab preview")  // (its row of buttons: rounder, like the Mac's)
+                if (auto row = Named(child, L"ActionsRow"))
+                    FindIn(row, [](const mux::DependencyObject& d) {
+                        if (d.try_as<muxc::Button>()) SetRadius(d, 8);
+                        return false;
+                    });
+            sp.visited = true;
             t_popups.push_back(std::move(sp));
         }
     }
+    for (auto& p : t_popups)
+        if (!p.visited && p.windowRoot) ForgetWindowCut(p);  // (closed: its window may be a new one next time)
 }
 
 // ---------------------------------------------------------------- tick
