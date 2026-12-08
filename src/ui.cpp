@@ -1570,7 +1570,7 @@ static mux::FrameworkElement BuildMacPage(NavHook& hook) {
                    SliderRow(L"macGrain", L"Grain", L"A fine grain over Dia's gradients: stops color banding. 0 is off.", 30), AccentRow()}));
     stack.Children().Append(Section(L"Window", rows({L"macTrafficLights", L"macLightsInactive"})));
     stack.Children().Append(Section(L"Toolbar", rows({L"macNavIcons", L"macChatIcon", L"macDownloadsInSidebar", L"macChatInSidebar", L"macSidebarButtonsBottom"})));
-    stack.Children().Append(Section(L"Address bar", rows({L"arcUrlBar", L"macCenterCommandBar"})));
+    stack.Children().Append(Section(L"Address bar", rows({L"macSidebarAddress", L"macCenterCommandBar", L"hideToolbar"})));
     stack.Children().Append(Section(L"Look and feel", rows({L"macShadows", L"macControls", L"macSmoothCorners"})));
     stack.Children().Append(Section(
         L"About",
@@ -7528,7 +7528,7 @@ static void UpdateArcBar();
 static void StyleStartPages();
 static void UpdateArcWindows();
 static void ScheduleArcAdopt() {
-    if (t_adoptPending || (!Engine_TweakOn(L"arcUrlBar") && !Engine_TweakOn(L"floatingNewTab"))) return;
+    if (t_adoptPending || (!Engine_TweakOn(L"arcUrlBar") && !Engine_TweakOn(L"floatingNewTab") && !Mac_FloatingCommandBar())) return;
     t_adoptPending = true;
     t_adoptToken = muxm::CompositionTarget::Rendering([](auto&&, auto&&) {
         muxm::CompositionTarget::Rendering(t_adoptToken);
@@ -7537,7 +7537,7 @@ static void ScheduleArcAdopt() {
             UpdateArcBar();
             UpdateArcWindows();
             // A command bar Dia just opened: placed (centered) before it's ever drawn at Dia's own spot.
-            if ((ArcWindowsOn() || Engine_TweakOn(L"floatingNewTab")) && !ArcSidebarOn()) HookCommandBarPopovers();
+            if ((ArcWindowsOn() || Engine_TweakOn(L"floatingNewTab") || Mac_FloatingCommandBar()) && !ArcSidebarOn()) HookCommandBarPopovers();
             UpdateAddressField();
             StyleStartPages();
         } catch (...) {
@@ -9792,7 +9792,7 @@ bool Ui_Tick() {
         UpdateHiddenToolbar();
         stage = "commandBar";
         SetArcKeys(Engine_TweakOn(L"floatingNewTab"));
-        if ((Engine_TweakOn(L"floatingNewTab") || ArcWindowsOn()) && !ArcSidebarOn())
+        if ((Engine_TweakOn(L"floatingNewTab") || ArcWindowsOn() || Mac_FloatingCommandBar()) && !ArcSidebarOn())
             HookCommandBarPopovers();  // (Arc mode hooks them already)
         stage = "newTab";
         UpdateNewTabMode();

@@ -44,6 +44,7 @@
 #include <winrt/Windows.UI.Text.h>
 
 #include <algorithm>
+#include <limits>
 #include <chrono>
 #include <atomic>
 #include <fstream>
@@ -2006,6 +2007,230 @@ static void UpdateSidebarButtons() {
             if (auto host = Obj<mux::FrameworkElement>(h)) HideEl(host, false);
 }
 
+// ---------------------------------------------------------------- our own address row in the sidebar
+// A row under the sidebar header: back, forward, reload, and a pill with the page's name. Clicking the
+// pill opens Dia's own command bar (as Ctrl+L does), floating in the middle of the window, where the
+// address can be edited, searched on Google or asked of Dia. Nothing of Dia's is moved: its buttons are
+// pressed for us through accessibility, so its own toolbar keeps working (or can be hidden).
+
+struct AddressRow {
+    winrt::weak_ref<muxc::Grid> header, paging;
+    winrt::weak_ref<muxc::Grid> row;
+    winrt::weak_ref<muxc::TextBlock> label;
+    winrt::weak_ref<muxc::Border> pill;
+    winrt::weak_ref<muxc::Button> back, fwd;
+    wf::IInspectable headerHeight{nullptr};
+    bool addedRows = false;
+    bool changedPagingRow = false;
+    mux::GridLength pagingRow{};
+};
+static thread_local std::vector<AddressRow> t_addr;
+
+static void PressDia(const wchar_t* name, const mux::XamlRoot& root) {
+    // Dia's button for the page this window shows: the one laid out (the others belong to hidden tabs).
+    muxc::Button pick{nullptr};
+    for (auto h : Nodes(name)) {
+        auto b = Obj<muxc::Button>(h);
+        if (!b || b.XamlRoot() != root || b.ActualWidth() <= 0) continue;
+        pick = b;
+        if (Shown(b)) break;
+    }
+    if (pick && pick.IsEnabled()) winrt::Microsoft::UI::Xaml::Automation::Peers::ButtonAutomationPeer(pick).Invoke();
+}
+
+static void OpenAddress() {  // Dia's own Ctrl+L
+    INPUT in[4] = {};
+    for (auto& i : in) i.type = INPUT_KEYBOARD;
+    in[0].ki.wVk = VK_CONTROL;
+    in[1].ki.wVk = 'L';
+    in[2].ki.wVk = 'L';
+    in[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    in[3].ki.wVk = VK_CONTROL;
+    in[3].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(4, in, sizeof(INPUT));
+}
+
+// The page's name as Dia shows it in its address field (falls back to the window's title).
+static std::wstring PageName(const mux::XamlRoot& root, HWND top) {
+    for (auto h : Nodes(L"AssistantBarHost")) {
+        auto host = Obj<mux::FrameworkElement>(h);
+        if (!host || host.XamlRoot() != root || host.ActualWidth() <= 0 || !Shown(host)) continue;
+        std::wstring t;
+        FindIn(host, [&](const mux::DependencyObject& d) {
+            if (auto tb = d.try_as<muxc::TextBlock>(); tb && !tb.Text().empty() && tb.ActualWidth() > 0) t = tb.Text();
+            return !t.empty();
+        });
+        if (!t.empty()) return t;
+    }
+    wchar_t buf[512] = {};
+    if (top) GetWindowTextW(top, buf, 512);
+    std::wstring t = buf;
+    for (auto suffix : {L" - Dia", L" — Dia"})
+        if (t.size() > wcslen(suffix) && t.compare(t.size() - wcslen(suffix), wcslen(suffix), suffix) == 0) t.resize(t.size() - wcslen(suffix));
+    return t.empty() ? L"Search or enter address" : t;
+}
+
+static void RemoveAddressRow(AddressRow& a) {
+    try {
+        if (auto r = a.row.get()) RemoveFromParent(r);
+        if (auto h = a.header.get()) {
+            if (a.addedRows) h.RowDefinitions().Clear();
+            PutBack(h, mux::FrameworkElement::HeightProperty(), a.headerHeight);
+        }
+        if (auto p = a.paging.get(); p && a.changedPagingRow && p.RowDefinitions().Size() > 0) p.RowDefinitions().GetAt(0).Height(a.pagingRow);
+    } catch (...) {
+    }
+}
+
+static void UpdateAddressRows() {
+    bool on = MacOn(L"macSidebarAddress") && !Engine_TweakOn(L"arcUrlBar");  // (the old moved-in bar wins if it's on)
+    std::erase_if(t_addr, [](AddressRow& a) {
+        bool gone = !a.header.get() || !a.row.get();
+        if (gone) RemoveAddressRow(a);
+        return gone;
+    });
+    if (!on) {
+        for (auto& a : t_addr) RemoveAddressRow(a);
+        t_addr.clear();
+        return;
+    }
+    for (auto h : Nodes(L"WindowDragHeader")) {
+        auto header = Obj<muxc::Grid>(h);
+        if (!header || !header.XamlRoot() || header.ActualHeight() <= 0) continue;
+        AddressRow* known = nullptr;
+        for (auto& a : t_addr)
+            if (a.header.get() == header) known = &a;
+        if (!known) {
+            auto paging = muxm::VisualTreeHelper::GetParent(header).try_as<muxc::Grid>();
+            if (!paging) continue;
+            AddressRow a;
+            a.header = winrt::make_weak(header);
+            a.paging = winrt::make_weak(paging);
+            a.headerHeight = LocalValue(header, mux::FrameworkElement::HeightProperty());
+            double top = header.ActualHeight();
+            try {
+                // The header gets a second row (its own first row keeps its height); it and the sidebar's
+                // first row size to fit, so the tabs below move down by the address row.
+                if (header.RowDefinitions().Size() == 0) {
+                    muxc::RowDefinition r0, r1;
+                    r0.Height({top, mux::GridUnitType::Pixel});
+                    r1.Height(mux::GridLengthHelper::Auto());
+                    header.RowDefinitions().Append(r0);
+                    header.RowDefinitions().Append(r1);
+                    a.addedRows = true;
+                } else {
+                    muxc::RowDefinition r1;
+                    r1.Height(mux::GridLengthHelper::Auto());
+                    header.RowDefinitions().Append(r1);
+                }
+                header.Height(std::numeric_limits<double>::quiet_NaN());
+                if (paging.RowDefinitions().Size() > 0) {
+                    auto r0 = paging.RowDefinitions().GetAt(0);
+                    if (r0.Height().GridUnitType != mux::GridUnitType::Auto) {
+                        a.pagingRow = r0.Height();
+                        a.changedPagingRow = true;
+                        r0.Height(mux::GridLengthHelper::Auto());
+                    }
+                }
+                auto like = Named(header, L"OverflowButton").try_as<muxc::Button>();
+                muxc::Grid row;
+                row.Name(L"diatweaksMacAddressRow");
+                row.Margin({8, 0, 8, 8});
+                row.ColumnSpacing(2);
+                muxc::ColumnDefinition c0, c1, c2, c3;
+                c0.Width(mux::GridLengthHelper::Auto());
+                c1.Width(mux::GridLengthHelper::Auto());
+                c2.Width(mux::GridLengthHelper::Auto());
+                c3.Width({1, mux::GridUnitType::Star});
+                for (auto& c : {c0, c1, c2, c3}) row.ColumnDefinitions().Append(c);
+                muxc::Grid::SetRow(row, (int)header.RowDefinitions().Size() - 1);
+                muxc::Grid::SetColumnSpan(row, (std::max)(1, (int)header.ColumnDefinitions().Size()));
+                const wchar_t* glyphs[3] = {L"\xE76B", L"\xE76C", L"\xE72C"};  // (chevrons like the toolbar's, reload)
+                const wchar_t* names[3] = {L"BackButton", L"ForwardButton", L"ReloadButton"};
+                const wchar_t* tips[3] = {L"Back", L"Forward", L"Reload"};
+                for (int i = 0; i < 3; i++) {
+                    auto b = SidebarButton(like, glyphs[i], L"diatweaksMacNav", tips[i]);
+                    b.Width(28);
+                    b.Height(32);
+                    muxc::Grid::SetColumn(b, i);
+                    std::wstring dia = names[i];
+                    b.Click([dia](wf::IInspectable const& sender, auto&&) {
+                        try {
+                            if (auto me = sender.try_as<mux::FrameworkElement>()) PressDia(dia.c_str(), me.XamlRoot());
+                        } catch (...) {
+                        }
+                    });
+                    row.Children().Append(b);
+                    if (i == 0) a.back = winrt::make_weak(b);
+                    if (i == 1) a.fwd = winrt::make_weak(b);
+                }
+                // The pill: a soft rounded field with the page's name; click to type an address or search.
+                bool dark = header.ActualTheme() == mux::ElementTheme::Dark;
+                muxc::Border pill;
+                pill.Name(L"diatweaksMacAddressPill");
+                pill.Height(32);
+                pill.Margin({4, 0, 0, 0});
+                pill.CornerRadius({10, 10, 10, 10});
+                pill.Background(Solid(dark ? 0x14FFFFFF : 0x0D000000));
+                pill.Padding({10, 0, 10, 0});
+                muxc::TextBlock label;
+                label.VerticalAlignment(mux::VerticalAlignment::Center);
+                label.TextTrimming(mux::TextTrimming::CharacterEllipsis);
+                label.FontSize(13);
+                label.Opacity(0.85);
+                label.Text(PageName(header.XamlRoot(), TopOf(header)));
+                if (like) label.Foreground(like.Foreground());
+                pill.Child(label);
+                muxc::Grid::SetColumn(pill, 3);
+                pill.PointerEntered([dark](wf::IInspectable const& s, auto&&) {
+                    if (auto p = s.try_as<muxc::Border>()) p.Background(Solid(dark ? 0x22FFFFFF : 0x17000000));
+                });
+                pill.PointerExited([dark](wf::IInspectable const& s, auto&&) {
+                    if (auto p = s.try_as<muxc::Border>()) p.Background(Solid(dark ? 0x14FFFFFF : 0x0D000000));
+                });
+                pill.PointerPressed([](auto&&, mux::Input::PointerRoutedEventArgs const& e) { e.Handled(true); });  // (no window drag)
+                pill.Tapped([](auto&&, auto&&) {
+                    try {
+                        OpenAddress();
+                    } catch (...) {
+                    }
+                });
+                winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(pill, L"Address");
+                row.Children().Append(pill);
+                header.Children().Append(row);
+                a.row = winrt::make_weak(row);
+                a.label = winrt::make_weak(label);
+                a.pill = winrt::make_weak(pill);
+            } catch (winrt::hresult_error const& e) {
+                Log("mac: address row couldn't be added (0x%08lx)", (unsigned long)e.code());
+                RemoveAddressRow(a);
+                continue;
+            }
+            t_addr.push_back(a);
+            Log("mac: address row added to a sidebar header");
+            known = &t_addr.back();
+        }
+        // Keep the name and the back / forward state in step with the page.
+        if (auto label = known->label.get()) {
+            auto name = PageName(header.XamlRoot(), TopOf(header));
+            if (std::wstring(label.Text()) != name) label.Text(name);
+        }
+        auto enabledLike = [&](const wchar_t* dia, const winrt::weak_ref<muxc::Button>& ours) {
+            auto b = ours.get();
+            if (!b) return;
+            bool en = true;
+            for (auto hh : Nodes(dia))
+                if (auto d = Obj<muxc::Button>(hh); d && d.XamlRoot() == header.XamlRoot() && d.ActualWidth() > 0 && Shown(d)) {
+                    en = d.IsEnabled();
+                    break;
+                }
+            if (b.IsEnabled() != en) b.IsEnabled(en);
+        };
+        enabledLike(L"BackButton", known->back);
+        enabledLike(L"ForwardButton", known->fwd);
+    }
+}
+
 // ---------------------------------------------------------------- theme (Settings > macOS Look > Theme)
 static std::vector<mux::XamlRoot> OurRoots();
 // Theme colors laid over Dia's own gradient tint, light / dark / auto, and a fine grain that breaks up
@@ -2361,7 +2586,9 @@ static void UpdateCommandBarGlass() {
 // From the address in the sidebar (Address bar: Sidebar), the command bar floats centered over the window
 // instead of opening as Dia's large panel at the address (ui.cpp's PlaceCommandBar asks this).
 bool Mac_FloatingCommandBar() {
-    return MacOn(L"macCenterCommandBar") && Engine_TweakOn(L"arcUrlBar") && Engine_TweakValue(L"arcUrlBar") == L"sidebar";
+    if (!MacOn(L"macCenterCommandBar")) return false;
+    if (MacOn(L"macSidebarAddress")) return true;  // (our own address row)
+    return Engine_TweakOn(L"arcUrlBar") && Engine_TweakValue(L"arcUrlBar") == L"sidebar";
 }
 
 // The downloads list: its flyout (on Dia's downloads button) is told before it opens to use a window of
@@ -2539,6 +2766,7 @@ void Mac_Tick() {
     if (tick % 10 == 0) Stage("controls", [] { UpdateResources(); });
     if (tick % 4 == 0) {
         Stage("sidebar buttons", [] { UpdateSidebarButtons(); });
+        Stage("address row", [] { UpdateAddressRows(); });
         Stage("theme", [] {
             FindLayers();
             UpdateGrain();
