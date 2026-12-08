@@ -270,7 +270,7 @@ static muxm::Brush Glossy(uint32_t base) {
         g.RadiusX(0.7);
         g.RadiusY(0.75);
         muxm::GradientStop inner, mid, outer;
-        inner.Color(Argb(Mix(base, 0xFFFFFFFF, 38)));
+        inner.Color(Argb(Mix(base, 0xFFFFFFFF, 30)));
         inner.Offset(0.0);
         mid.Color(Argb(base));
         mid.Offset(0.6);
@@ -291,7 +291,7 @@ static muxm::Brush Shine() {
     g.StartPoint({0.5, 0});
     g.EndPoint({0.5, 1});
     muxm::GradientStop a, b;
-    a.Color(Color{0xC0, 0xFF, 0xFF, 0xFF});
+    a.Color(Color{0x9C, 0xFF, 0xFF, 0xFF});
     a.Offset(0);
     b.Color(Color{0x00, 0xFF, 0xFF, 0xFF});
     b.Offset(1);
@@ -379,13 +379,13 @@ static muxc::StackPanel MakeLights(Lights& s) {
         dot.Width(kLight);
         dot.Height(kLight);
         dot.CornerRadius({kLight / 2, kLight / 2, kLight / 2, kLight / 2});
-        dot.BorderThickness({0.5, 0.5, 0.5, 0.5});
+        dot.BorderThickness({0.75, 0.75, 0.75, 0.75});
         dot.Background(Glossy(colors[i]->fill));  // (colored from the start; PaintLights keeps it right)
         dot.BorderBrush(Solid(colors[i]->stroke));
         g.Children().Append(dot);
         muxc::Border shine;  // the glassy highlight in the top half
-        shine.Width(kLight * 0.62);
-        shine.Height(kLight * 0.42);
+        shine.Width(kLight * 0.58);
+        shine.Height(kLight * 0.38);
         shine.CornerRadius({kLight * 0.31, kLight * 0.31, kLight * 0.21, kLight * 0.21});
         shine.HorizontalAlignment(mux::HorizontalAlignment::Center);
         shine.VerticalAlignment(mux::VerticalAlignment::Top);
@@ -1773,23 +1773,62 @@ static void MacPreview(const mux::FrameworkElement& child) {
 // A downloads button in the sidebar header, just left of the tab search button. It opens Dia's own
 // downloads list under it; Dia's toolbar button is hidden meanwhile.
 
-struct SidebarDownloads {
-    winrt::weak_ref<muxc::Grid> header;
-    winrt::weak_ref<muxc::Button> button;
-};
-static thread_local std::vector<SidebarDownloads> t_sbDownloads;
+// Our sidebar buttons (downloads, chat) live in a small tray: in the sidebar header just left of tab
+// search, or with "buttons at the bottom" in a bar at the bottom of the sidebar, where Dia's own tab
+// search button moves too. They look exactly like Dia's tab search button (its own template).
+
 struct HiddenEl {
     winrt::weak_ref<mux::FrameworkElement> el;
-    wf::IInspectable saved{nullptr};
+    wf::IInspectable vis{nullptr}, maxW{nullptr}, op{nullptr}, hit{nullptr};
 };
-static thread_local std::vector<HiddenEl> t_hiddenDownloads;
+static thread_local std::vector<HiddenEl> t_hidden;  // Dia's toolbar downloads / chat, while ours stand in
 
-static muxc::Button DiaDownloadsButton(const mux::XamlRoot& root) {
+static void HideEl(const mux::FrameworkElement& el, bool collapse) {
+    bool known = false;
+    for (auto& x : t_hidden)
+        if (x.el.get() == el) known = true;
+    if (!known)
+        t_hidden.push_back({winrt::make_weak(el), LocalValue(el, mux::UIElement::VisibilityProperty()),
+                            LocalValue(el, mux::FrameworkElement::MaxWidthProperty()), LocalValue(el, mux::UIElement::OpacityProperty()),
+                            LocalValue(el, mux::UIElement::IsHitTestVisibleProperty())});
+    if (collapse) {
+        if (el.Visibility() != mux::Visibility::Collapsed) el.Visibility(mux::Visibility::Collapsed);
+    } else {  // (still "shown", so Dia's button can be invoked; just takes no room and can't be seen)
+        if (el.MaxWidth() != 0) el.MaxWidth(0);
+        if (el.Opacity() != 0) el.Opacity(0);
+        if (el.IsHitTestVisible()) el.IsHitTestVisible(false);
+    }
+}
+
+static void UnhideAll(const std::function<bool(const mux::FrameworkElement&)>& which) {
+    for (auto it = t_hidden.begin(); it != t_hidden.end();) {
+        auto e = it->el.get();
+        if (e && !which(e)) {
+            ++it;
+            continue;
+        }
+        if (e) {
+            try {
+                PutBack(e, mux::UIElement::VisibilityProperty(), it->vis);
+                PutBack(e, mux::FrameworkElement::MaxWidthProperty(), it->maxW);
+                PutBack(e, mux::UIElement::OpacityProperty(), it->op);
+                PutBack(e, mux::UIElement::IsHitTestVisibleProperty(), it->hit);
+            } catch (...) {
+            }
+        }
+        it = t_hidden.erase(it);
+    }
+}
+
+static muxc::Button DiaButtonIn(const wchar_t* hostName, const wchar_t* buttonName, const mux::XamlRoot& root) {
     muxc::Button any{nullptr};
-    for (auto h : Nodes(L"DownloadsHost")) {
+    for (auto h : Nodes(hostName)) {
         auto host = Obj<mux::FrameworkElement>(h);
         if (!host || !host.IsLoaded()) continue;
-        auto b = FindIn(host, [](const mux::DependencyObject& d) { return (bool)d.try_as<muxc::Button>(); }).try_as<muxc::Button>();
+        auto b = FindIn(host, [buttonName](const mux::DependencyObject& d) {
+                     auto x = d.try_as<muxc::Button>();
+                     return x && (!buttonName || x.Name() == buttonName);
+                 }).try_as<muxc::Button>();
         if (!b) continue;
         if (root && host.XamlRoot() == root) return b;
         if (!any) any = b;
@@ -1798,7 +1837,7 @@ static muxc::Button DiaDownloadsButton(const mux::XamlRoot& root) {
 }
 
 static void OpenDownloads(const muxc::Button& from) {
-    auto dia = DiaDownloadsButton(from.XamlRoot());
+    auto dia = DiaButtonIn(L"DownloadsHost", nullptr, from.XamlRoot());
     if (!dia) return;
     if (auto f = dia.Flyout()) {
         muxc::Primitives::FlyoutShowOptions opts;
@@ -1809,63 +1848,162 @@ static void OpenDownloads(const muxc::Button& from) {
     }
 }
 
-static void UpdateSidebarDownloads() {
-    bool on = MacOn(L"macDownloadsInSidebar");
-    if (!on) {
-        for (auto& x : t_sbDownloads)
-            if (auto b = x.button.get()) RemoveFromParent(b);
-        t_sbDownloads.clear();
-        for (auto& x : t_hiddenDownloads)
-            if (auto e = x.el.get()) PutBack(e, mux::UIElement::VisibilityProperty(), x.saved);
-        t_hiddenDownloads.clear();
-        return;
+static void OpenChat(const muxc::Button& from) {
+    if (auto dia = DiaButtonIn(L"ChatButtonHost", L"ChatButton", from.XamlRoot()))
+        winrt::Microsoft::UI::Xaml::Automation::Peers::ButtonAutomationPeer(dia).Invoke();  // (Dia's chat panel opens or closes)
+}
+
+// A button made like Dia's tab search button: same template (so the same hover square, and no box
+// when idle), same size, with a small outline icon like the sidebar's others.
+static muxc::Button SidebarButton(const muxc::Button& like, const wchar_t* glyph, const wchar_t* name, const wchar_t* tip) {
+    muxc::Button b;
+    b.Name(name);
+    if (like) {
+        if (auto t = like.Template()) b.Template(t);
+        if (auto st = like.Style()) b.Style(st);
+        b.Background(like.Background());
+        b.BorderBrush(like.BorderBrush());
+        b.BorderThickness(like.BorderThickness());
+        b.Padding(like.Padding());
+        b.CornerRadius(like.CornerRadius());
+        b.Foreground(like.Foreground());
+    } else {
+        if (auto t = BareTemplate()) b.Template(t);
     }
-    std::erase_if(t_sbDownloads, [](const SidebarDownloads& x) { return !x.header.get() || !x.button.get(); });
+    b.Width(like && like.ActualWidth() > 0 ? like.ActualWidth() : 32);
+    b.Height(like && like.ActualHeight() > 0 ? like.ActualHeight() : 44);
+    b.MinWidth(0);
+    muxc::FontIcon icon;
+    icon.Glyph(glyph);
+    icon.FontSize(13);  // (the size of the sidebar's other icons)
+    b.Content(icon);
+    winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(b, tip);
+    muxc::ToolTipService::SetToolTip(b, box_value(tip));
+    return b;
+}
+
+struct Tray {
+    winrt::weak_ref<muxc::Grid> header;
+    winrt::weak_ref<muxc::StackPanel> tray;
+    winrt::weak_ref<muxc::Grid> bar;            // bottom mode: the bar at the bottom of the sidebar
+    winrt::weak_ref<mux::FrameworkElement> tabSearch;  // Dia's OverflowButtonHost, moved into the bar
+    uint32_t tabSearchAt = 0;
+    std::wstring layout;  // which buttons and where, to notice a settings change
+};
+static thread_local std::vector<Tray> t_trays;
+
+static void TearDown(Tray& t) {
+    try {
+        if (auto ts = t.tabSearch.get()) {  // Dia's tab search button back where it was
+            RemoveFromParent(ts);
+            if (auto h = t.header.get()) h.Children().InsertAt((std::min)(t.tabSearchAt, h.Children().Size()), ts);
+        }
+        if (auto tr = t.tray.get()) RemoveFromParent(tr);
+        if (auto b = t.bar.get()) RemoveFromParent(b);
+    } catch (...) {
+    }
+}
+
+static void UpdateSidebarButtons() {
+    bool dl = MacOn(L"macDownloadsInSidebar"), chat = MacOn(L"macChatInSidebar"), bottom = MacOn(L"macSidebarButtonsBottom");
+    std::wstring layout = (dl ? L"d" : L"") + std::wstring(chat ? L"c" : L"") + (bottom ? L"b" : L"");
+    if (!dl) UnhideAll([](const mux::FrameworkElement& e) { return e.Name() == L"DownloadsHost"; });
+    if (!chat) UnhideAll([](const mux::FrameworkElement& e) { return e.Name() == L"ChatButtonHost"; });
+    for (auto it = t_trays.begin(); it != t_trays.end();) {
+        if (!it->header.get() || it->layout != layout || !it->tray.get()) {
+            TearDown(*it);
+            it = t_trays.erase(it);
+        } else
+            ++it;
+    }
+    if (!dl && !chat && !bottom) return;
     for (auto h : Nodes(L"WindowDragHeader")) {
         auto header = Obj<muxc::Grid>(h);
         if (!header || !header.XamlRoot()) continue;
         bool have = false;
-        for (auto& x : t_sbDownloads)
-            if (x.header.get() == header) have = true;
+        for (auto& t : t_trays)
+            if (t.header.get() == header) have = true;
         if (have) continue;
-        auto overflow = Named(header, L"OverflowButton").try_as<muxc::Button>();
-        muxc::Button b;
-        b.Name(L"diatweaksMacDownloads");
-        if (overflow && overflow.Style()) b.Style(overflow.Style());  // (looks just like Dia's tab search button)
-        b.Width(overflow && overflow.ActualWidth() > 0 ? overflow.ActualWidth() : 32);
-        b.Height(overflow && overflow.ActualHeight() > 0 ? overflow.ActualHeight() : 44);
-        b.Padding({0, 0, 0, 0});
-        muxc::FontIcon icon;
-        icon.Glyph(L"\xE896");  // (Download)
-        icon.FontSize(15);
-        b.Content(icon);
-        winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(b, L"Downloads");
-        muxc::ToolTipService::SetToolTip(b, box_value(L"Downloads"));
-        muxc::Grid::SetColumn(b, header.ColumnDefinitions().Size() > 2 ? 1 : 0);
-        b.HorizontalAlignment(mux::HorizontalAlignment::Right);
-        b.VerticalAlignment(mux::VerticalAlignment::Top);
-        b.Click([](wf::IInspectable const& sender, auto&&) {
-            try {
-                if (auto me = sender.try_as<muxc::Button>()) OpenDownloads(me);
-            } catch (...) {
+        auto tsHost = Named(header, L"OverflowButtonHost");
+        auto like = Named(header, L"OverflowButton").try_as<muxc::Button>();
+        Tray t;
+        t.header = winrt::make_weak(header);
+        t.layout = layout;
+        muxc::StackPanel tray;
+        tray.Name(L"diatweaksMacTray");
+        tray.Orientation(muxc::Orientation::Horizontal);
+        if (chat) {
+            auto b = SidebarButton(like, L"\xE8BD", L"diatweaksMacChat", L"Chat");  // (Message)
+            b.Click([](wf::IInspectable const& sender, auto&&) {
+                try {
+                    if (auto me = sender.try_as<muxc::Button>()) OpenChat(me);
+                } catch (...) {
+                }
+            });
+            tray.Children().Append(b);
+        }
+        if (dl) {
+            auto b = SidebarButton(like, L"\xE896", L"diatweaksMacDownloads", L"Downloads");  // (Download)
+            b.Click([](wf::IInspectable const& sender, auto&&) {
+                try {
+                    if (auto me = sender.try_as<muxc::Button>()) OpenDownloads(me);
+                } catch (...) {
+                }
+            });
+            tray.Children().Append(b);
+        }
+        try {
+            if (bottom) {
+                // A bar along the bottom of the sidebar (the last row of Dia's sidebar grid, otherwise
+                // only used by its space switcher), buttons at its right end, tab search last.
+                auto paging = muxm::VisualTreeHelper::GetParent(header).try_as<muxc::Grid>();
+                if (!paging) continue;
+                muxc::Grid bar;
+                bar.Name(L"diatweaksMacBottomBar");
+                bar.Height(like && like.ActualHeight() > 0 ? like.ActualHeight() : 44);
+                bar.Padding({8, 0, 8, 4});
+                bar.VerticalAlignment(mux::VerticalAlignment::Bottom);
+                int rows = (int)paging.RowDefinitions().Size();
+                muxc::Grid::SetRow(bar, rows > 0 ? rows - 1 : 0);
+                if (tsHost) {
+                    uint32_t at = 0;
+                    if (header.Children().IndexOf(tsHost, at)) {
+                        header.Children().RemoveAt(at);
+                        t.tabSearch = winrt::make_weak(tsHost);
+                        t.tabSearchAt = at;
+                        tray.Children().Append(tsHost);
+                    }
+                }
+                tray.HorizontalAlignment(mux::HorizontalAlignment::Right);
+                tray.VerticalAlignment(mux::VerticalAlignment::Center);
+                bar.Children().Append(tray);
+                paging.Children().Append(bar);
+                t.bar = winrt::make_weak(bar);
+            } else {
+                muxc::Grid::SetColumn(tray, header.ColumnDefinitions().Size() > 2 ? 1 : 0);
+                tray.HorizontalAlignment(mux::HorizontalAlignment::Right);
+                tray.VerticalAlignment(mux::VerticalAlignment::Top);
+                header.Children().Append(tray);
             }
-        });
-        header.Children().Append(b);
-        t_sbDownloads.push_back({winrt::make_weak(header), winrt::make_weak(b)});
-        Log("mac: downloads button added to the sidebar");
+        } catch (winrt::hresult_error const& e) {
+            Log("mac: sidebar buttons couldn't be placed (0x%08lx)", (unsigned long)e.code());
+            TearDown(t);
+            continue;
+        }
+        t.tray = winrt::make_weak(tray);
+        t_trays.push_back(t);
+        Log("mac: sidebar buttons placed (%s)", bottom ? "bottom" : "header");
     }
-    // Dia's own toolbar button goes, where its list can be opened from ours.
-    for (auto h : Nodes(L"DownloadsHost")) {
-        auto host = Obj<mux::FrameworkElement>(h);
-        if (!host) continue;
-        auto b = FindIn(host, [](const mux::DependencyObject& d) { return (bool)d.try_as<muxc::Button>(); }).try_as<muxc::Button>();
-        if (!b || !b.Flyout()) continue;
-        bool known = false;
-        for (auto& x : t_hiddenDownloads)
-            if (x.el.get() == host) known = true;
-        if (!known) t_hiddenDownloads.push_back({winrt::make_weak(host), LocalValue(host, mux::UIElement::VisibilityProperty())});
-        if (host.Visibility() != mux::Visibility::Collapsed) host.Visibility(mux::Visibility::Collapsed);
-    }
+    // Dia's own toolbar buttons step aside while ours stand in.
+    if (dl)
+        for (auto h : Nodes(L"DownloadsHost"))
+            if (auto host = Obj<mux::FrameworkElement>(h)) {
+                auto b = FindIn(host, [](const mux::DependencyObject& d) { return (bool)d.try_as<muxc::Button>(); }).try_as<muxc::Button>();
+                if (b) HideEl(host, (bool)b.Flyout());  // (no flyout: Dia opens the list itself, so keep its button "shown")
+            }
+    if (chat)
+        for (auto h : Nodes(L"ChatButtonHost"))
+            if (auto host = Obj<mux::FrameworkElement>(h)) HideEl(host, false);
 }
 
 // ---------------------------------------------------------------- theme (Settings > macOS Look > Theme)
@@ -2101,6 +2239,131 @@ static void UpdateMode() {
     }
 }
 
+// The New Tab page: Dia's blurred background behind it bands the same way. While a New Tab page shows,
+// the grain covers the page area of the window too (not the sidebar: its layers have their own).
+struct PageGrain {
+    winrt::weak_ref<muxc::Grid> content;
+    winrt::weak_ref<muxc::Image> img;
+};
+static thread_local std::vector<PageGrain> t_pageGrain;
+
+static bool IsUnder(const mux::DependencyObject& el, const mux::DependencyObject& root) {
+    for (mux::DependencyObject d = el; d; d = muxm::VisualTreeHelper::GetParent(d))
+        if (d == root) return true;
+    return false;
+}
+
+static bool NewTabShowing(const mux::XamlRoot& root) {
+    for (auto h : Nodes(L"CommandBarContainerRoot")) {
+        auto fe = Obj<mux::FrameworkElement>(h);
+        if (!fe || fe.XamlRoot() != root || fe.ActualWidth() <= 0 || !Shown(fe)) continue;
+        for (mux::DependencyObject d = fe; d; d = muxm::VisualTreeHelper::GetParent(d))
+            if (auto x = d.try_as<mux::FrameworkElement>(); x && x.Name() == L"VariantHost") return true;  // (the page's box, not Ctrl+L)
+    }
+    return false;
+}
+
+static void UpdatePageGrain() {
+    int pct = Engine_TweakOn(L"macLook") ? Pct(L"macGrain", 30) : 0;
+    std::erase_if(t_pageGrain, [](const PageGrain& g) { return !g.content.get() || !g.img.get(); });
+    if (pct == 0) {
+        for (auto& g : t_pageGrain)
+            if (auto i = g.img.get()) RemoveFromParent(i);
+        t_pageGrain.clear();
+        return;
+    }
+    for (auto& root : OurRoots()) {
+        auto content = root.Content().try_as<muxc::Grid>();
+        if (!content) {
+            static thread_local bool told = false;
+            if (!told) told = true, Log("mac: New Tab grain: the window's content isn't a grid");
+            continue;
+        }
+        PageGrain* g = nullptr;
+        for (auto& x : t_pageGrain)
+            if (x.content.get() == content) g = &x;
+        if (!g) {
+            muxc::Image img;
+            img.Name(L"diatweaksPageGrain");
+            img.Source(GrainBitmap());
+            img.Stretch(muxm::Stretch::UniformToFill);
+            img.IsHitTestVisible(false);
+            img.HorizontalAlignment(mux::HorizontalAlignment::Left);
+            img.VerticalAlignment(mux::VerticalAlignment::Top);
+            muxc::Grid::SetRowSpan(img, (std::max)(1, (int)content.RowDefinitions().Size()));
+            muxc::Grid::SetColumnSpan(img, (std::max)(1, (int)content.ColumnDefinitions().Size()));
+            content.Children().Append(img);
+            t_pageGrain.push_back({winrt::make_weak(content), winrt::make_weak(img)});
+            g = &t_pageGrain.back();
+        }
+        auto img = g->img.get();
+        bool show = NewTabShowing(root);
+        auto vis = show ? mux::Visibility::Visible : mux::Visibility::Collapsed;
+        if (img.Visibility() != vis) img.Visibility(vis);
+        if (!show) continue;
+        // Right of a docked sidebar (inside this window), to the window's edges.
+        double left = 0;
+        for (auto h : Nodes(L"SidebarBorder"))
+            if (auto sb = Obj<mux::FrameworkElement>(h); sb && sb.XamlRoot() == root && Shown(sb) && IsUnder(sb, content)) {
+                try {
+                    left = (std::max)(left, (double)sb.TransformToVisual(content).TransformPoint({0, 0}).X + sb.ActualWidth());
+                } catch (...) {
+                }
+            }
+        double w = (std::max)(0.0, content.ActualWidth() - left), hgt = content.ActualHeight();
+        if (std::abs(img.Margin().Left - left) > 0.5) img.Margin({left, 0, 0, 0});
+        if (std::abs(img.Width() - w) > 0.5 || std::isnan(img.Width())) img.Width(w);
+        if (std::abs(img.Height() - hgt) > 0.5 || std::isnan(img.Height())) img.Height(hgt);
+        double op = pct * 0.0006;
+        if (std::abs(img.Opacity() - op) > 0.0001) img.Opacity(op);
+    }
+}
+
+// The command bar (New Tab box, Ctrl+L / Ctrl+T, the address from the sidebar) as frosted glass:
+// Windows' acrylic over whatever is behind it, tinted with Dia's own color for the box.
+struct Glassed {
+    winrt::weak_ref<muxc::Border> card;
+    wf::IInspectable saved{nullptr};
+};
+static thread_local std::vector<Glassed> t_glass;
+
+static void UpdateCommandBarGlass() {
+    bool on = MacOn(L"macControls");
+    std::erase_if(t_glass, [](const Glassed& g) { return !g.card.get(); });
+    if (!on) {
+        for (auto& g : t_glass)
+            if (auto c = g.card.get()) PutBack(c, muxc::Border::BackgroundProperty(), g.saved);
+        t_glass.clear();
+        return;
+    }
+    for (auto h : Nodes(L"CommandBarContainerRoot")) {
+        auto root = Obj<mux::FrameworkElement>(h);
+        if (!root || root.ActualWidth() <= 0) continue;
+        auto card = CommandBarCard(root).try_as<muxc::Border>();
+        if (!card) continue;
+        bool known = false;
+        for (auto& g : t_glass)
+            if (g.card.get() == card) known = true;
+        if (known) continue;
+        auto sc = card.Background().try_as<muxm::SolidColorBrush>();
+        if (!sc) continue;  // (already acrylic or a gradient: leave it)
+        auto c = sc.Color();
+        t_glass.push_back({winrt::make_weak(card), LocalValue(card, muxc::Border::BackgroundProperty())});
+        muxm::AcrylicBrush glass;
+        glass.TintColor(Color{0xFF, c.R, c.G, c.B});
+        glass.TintOpacity(0.5);
+        glass.TintLuminosityOpacity(0.78);
+        glass.FallbackColor(c);
+        card.Background(glass);
+    }
+}
+
+// From the address in the sidebar (Address bar: Sidebar), the command bar floats centered over the window
+// instead of opening as Dia's large panel at the address (ui.cpp's PlaceCommandBar asks this).
+bool Mac_FloatingCommandBar() {
+    return MacOn(L"macCenterCommandBar") && Engine_TweakOn(L"arcUrlBar") && Engine_TweakValue(L"arcUrlBar") == L"sidebar";
+}
+
 // The downloads list: its flyout (on Dia's downloads button) is told before it opens to use a window of
 // its own with Windows' acrylic, the only blur that can show the web page behind it.
 struct FlyoutBlur {
@@ -2268,16 +2531,18 @@ void Mac_Tick() {
         Stage("chevrons", [] { UpdateNavIcons(); });
         Stage("chat icon", [] { UpdateChatIcon(); });
         Stage("shadows", [] { UpdateShadows(); });
+        Stage("glass", [] { UpdateCommandBarGlass(); });
         Stage("smooth corners", [] {
             if (MacOn(L"macSmoothCorners")) UpdateSmoothAll();
         });
     }
     if (tick % 10 == 0) Stage("controls", [] { UpdateResources(); });
     if (tick % 4 == 0) {
-        Stage("sidebar downloads", [] { UpdateSidebarDownloads(); });
+        Stage("sidebar buttons", [] { UpdateSidebarButtons(); });
         Stage("theme", [] {
             FindLayers();
             UpdateGrain();
+            UpdatePageGrain();
             UpdateTint();
             UpdateMode();
         });

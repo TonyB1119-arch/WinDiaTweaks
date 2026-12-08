@@ -102,6 +102,8 @@ void Mac_Tick();
 bool Mac_OwnsWindowButtons(void* xamlRoot);
 // The Mac accent as 0xAARRGGBB, while Mac controls are on (the media player's progress bar uses it).
 bool Mac_SliderAccent(uint32_t& argb);
+// The address in the sidebar opens the command bar floating centered over the window.
+bool Mac_FloatingCommandBar();
 struct MacAccent {
     const wchar_t* key;
     const wchar_t* label;

@@ -1569,7 +1569,8 @@ static mux::FrameworkElement BuildMacPage(NavHook& hook) {
                    SliderRow(L"macThemeIntensity", L"Intensity", L"How strongly the theme colors show.", 60),
                    SliderRow(L"macGrain", L"Grain", L"A fine grain over Dia's gradients: stops color banding. 0 is off.", 30), AccentRow()}));
     stack.Children().Append(Section(L"Window", rows({L"macTrafficLights", L"macLightsInactive"})));
-    stack.Children().Append(Section(L"Toolbar", rows({L"macNavIcons", L"macChatIcon", L"macDownloadsInSidebar"})));
+    stack.Children().Append(Section(L"Toolbar", rows({L"macNavIcons", L"macChatIcon", L"macDownloadsInSidebar", L"macChatInSidebar", L"macSidebarButtonsBottom"})));
+    stack.Children().Append(Section(L"Address bar", rows({L"arcUrlBar", L"macCenterCommandBar"})));
     stack.Children().Append(Section(L"Look and feel", rows({L"macShadows", L"macControls", L"macSmoothCorners"})));
     stack.Children().Append(Section(
         L"About",
@@ -7409,7 +7410,7 @@ static void PlaceCommandBar(const mux::FrameworkElement& layout) {
     }).try_as<mux::FrameworkElement>();
     if (!bar) return;  // some other popover (site menu, ...): leave it alone
     // Centered over the page: the Ctrl+T bar (Floating new tab bar patch), and every bar in Arc (Windows).
-    bool floating = InNewTabMode() || ArcWindowsOn();
+    bool floating = InNewTabMode() || ArcWindowsOn() || Mac_FloatingCommandBar();  // (macOS Look: from the sidebar too)
     bool arc = ArcSidebarOn();
     if (!floating && !arc) {
         if (lifted) UnliftCommandBar();
