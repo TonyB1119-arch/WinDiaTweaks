@@ -179,11 +179,11 @@ struct Light {
 };
 
 struct Lights {
-    winrt::weak_ref<muxc::Grid> header;
+    winrt::weak_ref<mux::FrameworkElement> header;
     winrt::weak_ref<mux::FrameworkElement> logo;
+    winrt::weak_ref<muxc::Canvas> host;    // a 0x0 canvas next to the logo: never clips, takes no room
     winrt::weak_ref<muxc::StackPanel> panel;
-    wf::IInspectable logoMargin{nullptr};  // Dia's own (local value, or none)
-    double logoShift = 0;
+    winrt::Windows::Foundation::Numerics::float3 logoTranslation{};  // Dia's own, put back when off
     bool hover = false, inactive = false, dark = false;
     Light l[3];
 };
@@ -307,19 +307,100 @@ static muxc::StackPanel MakeLights(Lights& s) {
     return p;
 }
 
-static void RemoveLights(Lights& s) {
-    if (auto p = s.panel.get())
-        if (auto parent = muxm::VisualTreeHelper::GetParent(p).try_as<muxc::Panel>()) {
-            uint32_t i;
-            if (parent.Children().IndexOf(p, i)) parent.Children().RemoveAt(i);
+static std::string U8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string out(n, 0);
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+// "Type#Name" of an element and its parents, for the log (to see where Dia keeps its logo).
+static std::string Chain(const mux::DependencyObject& from, int levels) {
+    std::string out;
+    mux::DependencyObject d = from;
+    for (int i = 0; d && i < levels; i++, d = muxm::VisualTreeHelper::GetParent(d)) {
+        std::wstring t(winrt::get_class_name(d));
+        if (auto dot = t.rfind(L'.'); dot != std::wstring::npos) t = t.substr(dot + 1);
+        if (auto fe = d.try_as<mux::FrameworkElement>()) {
+            if (!fe.Name().empty()) t += L"#" + std::wstring(fe.Name());
+            wchar_t sz[48];
+            swprintf(sz, 48, L"(%.0fx%.0f)", fe.ActualWidth(), fe.ActualHeight());
+            t += sz;
         }
-    if (auto logo = s.logo.get()) {
-        try {
-            PutBack(logo, mux::FrameworkElement::MarginProperty(), s.logoMargin);
-        } catch (...) {
-        }
+        out += (i ? " < " : "") + U8(t);
     }
+    return out;
+}
+
+static void RemoveLights(Lights& s) {
+    try {
+        if (auto host = s.host.get())
+            if (auto parent = muxm::VisualTreeHelper::GetParent(host).try_as<muxc::Panel>()) {
+                uint32_t i;
+                if (parent.Children().IndexOf(host, i)) parent.Children().RemoveAt(i);
+            }
+        if (auto logo = s.logo.get()) logo.Translation(s.logoTranslation);
+    } catch (...) {
+    }
+    s.host = nullptr;
     s.panel = nullptr;
+}
+
+// The buttons live in a 0x0 Canvas put in the same cell as Dia's logo (a Canvas never clips what's in
+// it and takes no room, so Dia's layout doesn't change). They sit where the logo was; the logo is moved
+// right by a render offset only (Translation), so it can't be squeezed out of its cell.
+static bool AddLights(Lights& s, const mux::FrameworkElement& header, const mux::FrameworkElement& logo) {
+    auto parent = muxm::VisualTreeHelper::GetParent(logo).try_as<muxc::Panel>();
+    if (!parent) {
+        Log("mac: window buttons: the logo isn't in a panel: %s", Chain(logo, 6).c_str());
+        return false;
+    }
+    muxc::Canvas host;
+    host.Name(L"diatweaksMacLightsHost");
+    host.Width(0);
+    host.Height(0);
+    host.HorizontalAlignment(mux::HorizontalAlignment::Left);
+    host.VerticalAlignment(mux::VerticalAlignment::Top);
+    host.IsHitTestVisible(true);
+    muxc::Grid::SetRow(host, muxc::Grid::GetRow(logo));
+    muxc::Grid::SetColumn(host, muxc::Grid::GetColumn(logo));
+    muxc::Canvas::SetZIndex(host, 1000);
+    if (auto sp = parent.try_as<muxc::StackPanel>(); sp && sp.Spacing() > 0)
+        host.Margin({sp.Orientation() == muxc::Orientation::Horizontal ? -sp.Spacing() : 0, sp.Orientation() == muxc::Orientation::Vertical ? -sp.Spacing() : 0, 0, 0});
+    auto p = MakeLights(s);
+    host.Children().Append(p);
+    uint32_t at = 0;
+    parent.Children().IndexOf(logo, at);
+    parent.Children().InsertAt(at + 1, host);  // (after the logo: drawn above it)
+    s.host = winrt::make_weak(host);
+    s.panel = winrt::make_weak(p);
+    s.logoTranslation = logo.Translation();
+    auto t = s.logoTranslation;
+    logo.Translation({t.x + (float)(kLightsW + kAfterLights), t.y, t.z});
+    Log("mac: window buttons added; logo in %s", Chain(logo, 5).c_str());
+    return true;
+}
+
+// Puts the buttons where the logo's spot is (in the canvas' own coordinates), vertically centered on it.
+static void PlaceLights(Lights& s, const mux::FrameworkElement& logo) {
+    auto host = s.host.get();
+    auto p = s.panel.get();
+    if (!host || !p) return;
+    try {
+        // Layout positions in the shared parent (ActualOffset leaves out our render offset on the logo).
+        auto lo = logo.ActualOffset(), ho = host.ActualOffset();
+        double x = lo.x - ho.x + 4;
+        double top = lo.y - ho.y, h = logo.ActualHeight();
+        if (auto bg = Named(logo, L"BackgroundBorder"); bg && bg.ActualHeight() > 0) {  // Dia's 32 px square
+            top += bg.TransformToVisual(logo).TransformPoint({0, 0}).Y;
+            h = bg.ActualHeight();
+        }
+        double y = std::round(top + h / 2 - kLight / 2);
+        if (std::abs(muxc::Canvas::GetLeft(p) - x) > 0.5) muxc::Canvas::SetLeft(p, x);
+        if (std::abs(muxc::Canvas::GetTop(p) - y) > 0.5) muxc::Canvas::SetTop(p, y);
+    } catch (...) {
+    }
 }
 
 static void UpdateLights() {
@@ -332,65 +413,48 @@ static void UpdateLights() {
     HWND fg = GetForegroundWindow();
     HWND fgRoot = fg ? GetAncestor(fg, GA_ROOTOWNER) : nullptr;
     for (auto h : Nodes(L"WindowDragHeader")) {
-        auto header = Obj<muxc::Grid>(h);
+        auto header = Obj<mux::FrameworkElement>(h);
         if (!header || !header.XamlRoot()) continue;
         Lights* s = nullptr;
         for (auto& x : t_lights)
             if (x.header.get() == header) s = &x;
-        auto logo = Named(header, L"AppMenuButton");
-        if (!logo || logo.ActualWidth() <= 0 || header.ActualWidth() <= 0) continue;  // (laid out next tick)
+        mux::FrameworkElement logo{nullptr};
+        if (s) logo = s->logo.get();
+        if (!logo) logo = Named(header, L"AppMenuButton");
+        if (!logo || logo.ActualWidth() <= 0) continue;  // (laid out next tick)
         if (!s) {
             Lights n;
             n.header = winrt::make_weak(header);
             n.logo = winrt::make_weak(logo);
-            n.logoMargin = LocalValue(logo, mux::FrameworkElement::MarginProperty());
             t_lights.push_back(n);
             s = &t_lights.back();
-            // Where Dia draws its logo now: the buttons take that spot and the logo moves right of them.
-            double logoX = 8;
+            bool ok = false;
             try {
-                logoX = logo.TransformToVisual(header).TransformPoint({0, 0}).X;
-            } catch (...) {
+                ok = AddLights(*s, header, logo);
+            } catch (winrt::hresult_error const& e) {
+                Log("mac: window buttons couldn't be added (0x%08lx): %s", (unsigned long)e.code(), Chain(logo, 6).c_str());
             }
-            double x0 = (std::max)(6.0, logoX + 4);
-            s->logoShift = x0 + kLightsW + kAfterLights - logoX;
-            auto m = logo.Margin();
-            m.Left += s->logoShift;
-            logo.Margin(m);
-            auto p = MakeLights(*s);
-            muxc::Grid::SetColumn(p, 0);
-            muxc::Grid::SetColumnSpan(p, (std::max)(1, (int)header.ColumnDefinitions().Size()));
-            muxc::Grid::SetRow(p, muxc::Grid::GetRow(logo));
-            p.Margin({x0, 0, 0, 0});
-            header.Children().Append(p);
-            s->panel = winrt::make_weak(p);
-            Log("mac: window buttons added to a sidebar header");
+            if (!ok) {
+                RemoveLights(*s);
+                s->logo = nullptr;  // (marks it as tried: not retried every tick)
+                continue;
+            }
         }
-        auto p = s->panel.get();
-        if (!p) continue;
-        // Vertically: centered on Dia's logo square (a 32 px square inside the header row).
-        double centerY = 22;
-        try {
-            if (auto bg = Named(logo, L"BackgroundBorder"); bg && bg.ActualHeight() > 0)
-                centerY = bg.TransformToVisual(header).TransformPoint({0, 0}).Y + bg.ActualHeight() / 2;
-            else
-                centerY = logo.TransformToVisual(header).TransformPoint({0, 0}).Y + logo.ActualHeight() / 2;
-        } catch (...) {
-        }
-        double top = std::round(centerY - kLight / 2);
-        if (std::abs(p.Margin().Top - top) > 0.5) p.Margin({p.Margin().Left, top, 0, 0});
+        if (!s->panel.get()) continue;
+        PlaceLights(*s, logo);
         HWND hwnd = TopOf(header);
         bool inactive = hwnd && fgRoot != hwnd && fg != hwnd;
         bool dark = header.ActualTheme() == mux::ElementTheme::Dark;
-        if (inactive != s->inactive || dark != s->dark || !s->l[0].dot.get() ||
-            !s->l[0].dot.get().Fill()) {
+        auto dot = s->l[0].dot.get();
+        if (inactive != s->inactive || dark != s->dark || !dot || !dot.Fill()) {
             s->inactive = inactive, s->dark = dark;
             PaintLights(*s);
         }
     }
-    // Headers that went away (window closed).
+    // Headers that went away (window closed), or buttons Dia threw out with a rebuilt header.
     for (auto it = t_lights.begin(); it != t_lights.end();) {
-        if (!it->header.get() || !it->panel.get()) {
+        bool tried = !it->logo.get() && !it->panel.get();
+        if (!it->header.get() || (!tried && (!it->host.get() || !it->panel.get() || !it->host.get().Parent()))) {
             RemoveLights(*it);
             it = t_lights.erase(it);
         } else
@@ -402,9 +466,9 @@ bool Mac_OwnsWindowButtons(void* xamlRoot) {
     if (!xamlRoot || !MacOn(L"macTrafficLights")) return false;
     for (auto& s : t_lights) {
         auto p = s.panel.get();
-        if (!p || p.ActualWidth() <= 0) continue;
+        if (!p) continue;
         try {
-            if (Identity(p.XamlRoot()) == xamlRoot && Shown(p)) return true;
+            if (Identity(p.XamlRoot()) == xamlRoot) return true;  // (sidebar open or closed: always the Mac ones)
         } catch (...) {
         }
     }
@@ -520,15 +584,33 @@ static void UpdateChatIcon() {
         for (auto& c : t_chat)
             if (c.button.get() == btn && c.bubble.get()) known = true;
         if (known) continue;
-        // Dia's icon: the first icon-like element in the button (a font glyph, a path or a picture).
-        auto icon = FindIn(btn, [](const mux::DependencyObject& d) {
-                        return d.try_as<muxc::FontIcon>() || d.try_as<muxc::PathIcon>() || d.try_as<muxc::BitmapIcon>() ||
-                               d.try_as<muxc::ImageIcon>() || d.try_as<muxc::AnimatedIcon>() || d.try_as<muxc::Image>() ||
-                               d.try_as<muxsh::Path>();
-                    }).try_as<mux::FrameworkElement>();
-        if (!icon) continue;
+        // Dia's icon: of the icon-like elements in the button (font glyph, path, picture), the biggest one
+        // that's actually on screen (the button also holds hidden alternates, e.g. for other states).
+        mux::FrameworkElement icon{nullptr};
+        double area = 0;
+        muxc::TextBlock label{nullptr};
+        FindIn(btn, [&](const mux::DependencyObject& d) {
+            if (auto tb = d.try_as<muxc::TextBlock>(); tb && !label && !tb.Text().empty()) label = tb;
+            bool iconish = d.try_as<muxc::FontIcon>() || d.try_as<muxc::PathIcon>() || d.try_as<muxc::BitmapIcon>() ||
+                           d.try_as<muxc::ImageIcon>() || d.try_as<muxc::AnimatedIcon>() || d.try_as<muxc::Image>() ||
+                           d.try_as<muxsh::Path>();
+            auto fe = d.try_as<mux::FrameworkElement>();
+            if (iconish && fe && Shown(fe) && fe.Opacity() > 0.05 && fe.ActualWidth() * fe.ActualHeight() > area) {
+                area = fe.ActualWidth() * fe.ActualHeight();
+                icon = fe;
+            }
+            return false;  // (look at everything)
+        });
+        if (!icon || area < 16) continue;  // (not laid out yet)
+        // A Path inside an icon control: replace the whole control, not just its shape.
+        for (auto up = muxm::VisualTreeHelper::GetParent(icon); up && up != btn; up = muxm::VisualTreeHelper::GetParent(up))
+            if (up.try_as<muxc::IconElement>() || up.try_as<muxc::AnimatedIcon>()) icon = up.as<mux::FrameworkElement>();
         auto parent = muxm::VisualTreeHelper::GetParent(icon).try_as<muxc::Panel>();
-        if (!parent) continue;  // (no panel to put the bubble in: leave Dia's icon)
+        if (!parent) {  // (no panel to put the bubble in: leave Dia's icon, and say where it is)
+            static thread_local bool told = false;
+            if (!told) told = true, Log("mac: Chat icon not replaced, its parent isn't a panel: %s", Chain(icon, 6).c_str());
+            continue;
+        }
         auto bubble = LoadXaml(kBubbleXaml).try_as<muxsh::Path>();
         if (!bubble) continue;
         double size = icon.ActualWidth() > 0 ? icon.ActualWidth() : 16;
@@ -538,7 +620,9 @@ static void UpdateChatIcon() {
         bubble.VerticalAlignment(mux::VerticalAlignment::Center);
         bubble.HorizontalAlignment(icon.HorizontalAlignment());
         bubble.IsHitTestVisible(false);
-        bubble.Fill(btn.Foreground());  // black on light, white on dark: the button's own text color
+        // Same color as the "Chat" text next to it: black on a light toolbar, white on a dark one.
+        muxm::Brush ink = label ? label.Foreground() : btn.Foreground();
+        bubble.Fill(ink);
         if (auto g = parent.try_as<muxc::Grid>()) {
             muxc::Grid::SetRow(bubble, muxc::Grid::GetRow(icon));
             muxc::Grid::SetColumn(bubble, muxc::Grid::GetColumn(icon));
@@ -553,10 +637,13 @@ static void UpdateChatIcon() {
         c.originalVis = icon.Visibility();
         icon.Visibility(mux::Visibility::Collapsed);
         winrt::weak_ref<muxsh::Path> wb = bubble;
+        winrt::weak_ref<muxc::TextBlock> wl = label ? winrt::make_weak(label) : winrt::weak_ref<muxc::TextBlock>{};
         c.fgToken = btn.RegisterPropertyChangedCallback(muxc::Control::ForegroundProperty(),
-                                                        [wb](mux::DependencyObject const& d, mux::DependencyProperty const&) {
-                                                            if (auto p = wb.get())
-                                                                if (auto b = d.try_as<muxc::Control>()) p.Fill(b.Foreground());
+                                                        [wb, wl](mux::DependencyObject const& d, mux::DependencyProperty const&) {
+                                                            auto p = wb.get();
+                                                            if (!p) return;
+                                                            if (auto l = wl.get()) p.Fill(l.Foreground());
+                                                            else if (auto b = d.try_as<muxc::Control>()) p.Fill(b.Foreground());
                                                         });
         t_chat.push_back(c);
         Log("mac: Chat icon replaced");
@@ -673,6 +760,9 @@ static void SelectedTabs(std::vector<mux::UIElement>& out) {
     }
 }
 
+// How high the new tab box and the selected tab float (ThemeShadow depth): soft but plainly there.
+static const float kBarLift = 28.0f, kTabLift = 14.0f;
+
 static void UpdateShadows() {
     bool on = MacOn(L"macShadows");
     bool round = MacOn(L"macControls");
@@ -681,11 +771,11 @@ static void UpdateShadows() {
         for (auto h : Nodes(L"CommandBarContainerRoot")) {
             auto root = Obj<mux::FrameworkElement>(h);
             if (!root || !root.XamlRoot() || root.ActualWidth() <= 0) continue;
-            if (auto card = CommandBarCard(root)) want.push_back({card, {6.0f, round ? 16.0 : 0.0}});
+            if (auto card = CommandBarCard(root)) want.push_back({card, {kBarLift, round ? 16.0 : 0.0}});
         }
         std::vector<mux::UIElement> tabs;
         SelectedTabs(tabs);
-        for (auto& t : tabs) want.push_back({t, {3.0f, 0.0}});
+        for (auto& t : tabs) want.push_back({t, {kTabLift, 0.0}});
     }
     // Drop what no longer qualifies (tab no longer selected, switched off).
     for (auto it = t_lifted.begin(); it != t_lifted.end();) {
@@ -701,6 +791,11 @@ static void UpdateShadows() {
             ++it;
     }
     for (auto& [el, zr] : want) Lift(el, zr.first, zr.second);
+    static thread_local size_t logged = (size_t)-1;
+    if (on && t_lifted.size() != logged) {
+        logged = t_lifted.size();
+        Log("mac: shadows on %zu element(s)", logged);
+    }
 }
 
 // ---------------------------------------------------------------- Mac controls (app-wide resources)
@@ -745,6 +840,12 @@ static mux::ResourceDictionary BuildResources(uint32_t accent) {
                        L"MenuFlyoutSubItemForegroundPointerOver", L"MenuFlyoutItemKeyboardAcceleratorTextForegroundPointerOver"})
             put(*r, k, brush(0xFFFFFFFF));
         put(*r, L"MenuFlyoutSubItemBackgroundPointerOver", brush(a));
+        // Text boxes: no gradient underline; a soft accent ring when focused.
+        uint32_t field = isDark ? 0x1FFFFFFF : 0x1F000000;
+        for (auto k : {L"TextControlElevationBorderBrush", L"TextControlBorderBrush", L"TextControlBorderBrushPointerOver"})
+            put(*r, k, brush(field));
+        for (auto k : {L"TextControlElevationBorderFocusedBrush", L"TextControlBorderBrushFocused"})
+            put(*r, k, brush((accent & 0x00FFFFFF) | 0x99000000));
         // Accent-colored controls (accent buttons, check boxes, selection) in the Mac accent.
         put(*r, L"AccentFillColorDefaultBrush", brush(a));
         put(*r, L"AccentFillColorSecondaryBrush", brush(aHover));
@@ -756,12 +857,18 @@ static mux::ResourceDictionary BuildResources(uint32_t accent) {
     put(d, L"ControlCornerRadius", box_value(mux::CornerRadius{6, 6, 6, 6}));
     put(d, L"OverlayCornerRadius", box_value(mux::CornerRadius{10, 10, 10, 10}));
     put(d, L"SliderTrackThemeHeight", box_value(4.0));
-    put(d, L"SliderHorizontalThumbWidth", box_value(16.0));
-    put(d, L"SliderHorizontalThumbHeight", box_value(16.0));
-    put(d, L"SliderVerticalThumbWidth", box_value(16.0));
-    put(d, L"SliderVerticalThumbHeight", box_value(16.0));
-    put(d, L"SliderInnerThumbWidth", box_value(14.0));
-    put(d, L"SliderInnerThumbHeight", box_value(14.0));
+    // The knob: a white pill (a long squircle), like macOS's media sliders, with no inner dot.
+    put(d, L"SliderHorizontalThumbWidth", box_value(24.0));
+    put(d, L"SliderHorizontalThumbHeight", box_value(14.0));
+    put(d, L"SliderVerticalThumbWidth", box_value(14.0));
+    put(d, L"SliderVerticalThumbHeight", box_value(24.0));
+    put(d, L"SliderThumbCornerRadius", box_value(mux::CornerRadius{7, 7, 7, 7}));
+    put(d, L"SliderInnerThumbWidth", box_value(0.0));
+    put(d, L"SliderInnerThumbHeight", box_value(0.0));
+    // Text boxes (the tab search box too): an even, thin border that turns the accent when focused,
+    // instead of Windows' blue underline.
+    put(d, L"TextControlBorderThemeThickness", box_value(mux::Thickness{1, 1, 1, 1}));
+    put(d, L"TextControlBorderThemeThicknessFocused", box_value(mux::Thickness{1, 1, 1, 1}));
     return d;
 }
 
