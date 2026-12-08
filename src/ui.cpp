@@ -418,6 +418,8 @@ static void RunProbe() {
 struct NavHook {
     winrt::weak_ref<muxc::NavigationView> nav;
     muxc::NavigationViewItem item{nullptr};
+    muxc::NavigationViewItem macItem{nullptr};  // "macOS Look" (mac.cpp's settings)
+    bool macShown = false;                      // page is the macOS Look page
     mux::FrameworkElement page{nullptr};
     muxc::Border updatesHost{nullptr};
     wf::IInspectable saved{nullptr};
@@ -734,8 +736,13 @@ static void ApplyPreset(const std::wstring& preset) {
     bool isArc = preset == L"arc", isArcWindows = preset == L"arcWindows";
     std::vector<std::pair<std::wstring, bool>> states;
     for (auto& t : Engine_Tweaks())
-        if (t.key != L"preset" && t.key != L"checkForUpdates" && t.key != L"normalLaunch" && !t.noSwitch)  // settings, not patches
+        if (t.key != L"preset" && t.key != L"checkForUpdates" && t.key != L"normalLaunch" && !t.noSwitch) {  // settings, not patches
+            if (t.key.rfind(L"mac", 0) == 0) {  // macOS Look: its parts keep their switches; None turns it off
+                if (t.key == L"macLook" && preset == L"none") states.push_back({t.key, false});
+                continue;
+            }
             states.push_back({t.key, (isArc && arc.count(t.key) > 0) || (isArcWindows && arcWindows.count(t.key) > 0)});
+        }
     if (isArc || isArcWindows) values.push_back({L"windowMaterial", L"acrylic"});
     if (isArc) values.push_back({L"arcUrlBar", L"sidebar"});
     if (isArcWindows) values.push_back({L"arcUrlBar", L"windows"});
@@ -1198,11 +1205,25 @@ static mux::FrameworkElement BuildPage(NavHook& hook) {
     std::map<std::wstring, std::vector<mux::FrameworkElement>> sections;
     for (auto& t : Engine_Tweaks()) {
         if (t.key == L"preset" || t.key == L"checkForUpdates") continue;  // shown on top, under Preset / Updates
+        if (t.key.rfind(L"mac", 0) == 0 && t.key != L"macLook") continue;  // (on the macOS Look page)
         std::wstring s = t.section.empty() ? L"Other" : t.section;
         if (!sections.count(s)) order.push_back(s);
         sections[s].push_back(Row(t));
     }
-    for (auto& s : order) stack.Children().Append(Section(s, sections[s]));
+    for (auto& s : order) {
+        if (s == L"macOS Look") {
+            auto wnav = hook.nav;  // (weak: the page mustn't keep Settings alive)
+            winrt::weak_ref<muxc::NavigationViewItem> wmac;
+            if (hook.macItem) wmac = winrt::make_weak(hook.macItem);
+            sections[s].push_back(ButtonRow(L"\xE771", L"macOS Look settings", L"Accent color and each part of the look.",
+                                            L"Open", [wnav, wmac] {
+                                                auto nav = wnav.get();
+                                                auto item = wmac.get();
+                                                if (nav && item) nav.SelectedItem(item);
+                                            }));
+        }
+        stack.Children().Append(Section(s, sections[s]));
+    }
 
     stack.Children().Append(Section(
         L"DiaTweaks",
@@ -1213,6 +1234,124 @@ static mux::FrameworkElement BuildPage(NavHook& hook) {
                    L"Open folder", [] {
                        ShellExecuteW(nullptr, L"open", Engine_Dir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                    })}));
+
+    scroll.Content(stack);
+    root.Children().Append(scroll);
+    return root;
+}
+
+// ---- Settings > macOS Look: the same rows as Patches, plus macOS's accent colors as round swatches.
+struct BoundSwatch {
+    std::wstring key;
+    winrt::weak_ref<muxsh::Ellipse> ring;
+};
+static thread_local std::vector<BoundSwatch> t_swatches;
+
+static void SyncSwatches() {
+    std::wstring cur = Engine_TweakValue(L"macAccent");
+    for (auto& s : t_swatches)
+        if (auto r = s.ring.get()) r.Opacity(s.key == cur ? 1.0 : 0.0);
+}
+
+static mux::FrameworkElement AccentRow() {
+    TweakInfo info;
+    info.title = L"Accent color";
+    info.desc = L"Sliders, switches, menu highlights and the media player's progress bar.";
+    info.icon = L"E790";
+    auto row = Row(info).as<muxc::Grid>();
+    t_toggles.pop_back();  // Row() made a switch; swatches instead
+    row.Children().RemoveAtEnd();
+    muxc::StackPanel p;
+    p.Orientation(muxc::Orientation::Horizontal);
+    p.Spacing(6);
+    p.VerticalAlignment(mux::VerticalAlignment::Center);
+    size_t n = 0;
+    const MacAccent* accents = Mac_Accents(n);
+    for (size_t i = 0; i < n; i++) {
+        auto& a = accents[i];
+        winrt::Windows::UI::Color c{(uint8_t)(a.argb >> 24), (uint8_t)(a.argb >> 16), (uint8_t)(a.argb >> 8), (uint8_t)a.argb};
+        muxc::Grid g;
+        g.Width(26);
+        g.Height(26);
+        g.Background(muxm::SolidColorBrush(winrt::Windows::UI::Color{0, 0, 0, 0}));
+        muxsh::Ellipse ring;  // shows around the chosen one
+        ring.Width(26);
+        ring.Height(26);
+        ring.StrokeThickness(2);
+        ring.Stroke(muxm::SolidColorBrush(c));
+        ring.Opacity(0);
+        muxsh::Ellipse dot;
+        dot.Width(18);
+        dot.Height(18);
+        dot.Fill(muxm::SolidColorBrush(c));
+        dot.HorizontalAlignment(mux::HorizontalAlignment::Center);
+        dot.VerticalAlignment(mux::VerticalAlignment::Center);
+        g.Children().Append(ring);
+        g.Children().Append(dot);
+        muxc::ToolTipService::SetToolTip(g, box_value(a.label));
+        winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(g, a.label);
+        std::wstring key = a.key;
+        g.Tapped([key](auto&&, auto&&) {
+            std::wstring v = key;
+            Engine_SetTweak(L"macAccent", true, &v);
+            SyncSwatches();
+        });
+        t_swatches.push_back({key, winrt::make_weak(ring)});
+        p.Children().Append(g);
+    }
+    muxc::Grid::SetColumn(p, 2);
+    row.Children().Append(p);
+    SyncSwatches();
+    return row;
+}
+
+static mux::FrameworkElement BuildMacPage(NavHook& hook) {
+    EnsureCardLook();
+    t_toggles.clear();
+    t_restartButtons.clear();
+    t_swatches.clear();
+
+    muxc::Grid root;
+    root.Padding({24, 44, 24, 24});
+    muxc::RowDefinition r0, r1;
+    r0.Height(mux::GridLengthHelper::Auto());
+    r1.Height({1, mux::GridUnitType::Star});
+    root.RowDefinitions().Append(r0);
+    root.RowDefinitions().Append(r1);
+    muxc::TextBlock title;
+    title.Text(L"macOS Look");
+    title.FontSize(20);
+    title.FontWeight(winrt::Microsoft::UI::Text::FontWeights::SemiBold());
+    title.Margin({16, 0, 0, 24});
+    root.Children().Append(title);
+
+    muxc::ScrollViewer scroll;
+    scroll.Margin({0, 0, -24, 0});
+    scroll.Padding({0, 0, 24, 0});
+    scroll.HorizontalScrollBarVisibility(muxc::ScrollBarVisibility::Disabled);
+    muxc::Grid::SetRow(scroll, 1);
+    muxc::StackPanel stack;
+    stack.Spacing(16);
+    stack.Padding({0, 0, 0, 24});
+
+    std::map<std::wstring, TweakInfo> tweaks;
+    for (auto& t : Engine_Tweaks()) tweaks[t.key] = t;
+    auto rows = [&](std::initializer_list<const wchar_t*> keys) {
+        std::vector<mux::FrameworkElement> out;
+        for (auto k : keys)
+            if (tweaks.count(k)) out.push_back(Row(tweaks[k]));
+        return out;
+    };
+    stack.Children().Append(Section(L"macOS Look", rows({L"macLook"})));
+    stack.Children().Append(Section(L"Theme", {AccentRow()}));
+    stack.Children().Append(Section(L"Window", rows({L"macTrafficLights", L"macLightsInactive"})));
+    stack.Children().Append(Section(L"Toolbar", rows({L"macNavIcons", L"macChatIcon"})));
+    stack.Children().Append(Section(L"Look and feel", rows({L"macShadows", L"macControls"})));
+    stack.Children().Append(Section(
+        L"About",
+        {ButtonRow(L"\xE946", L"Built on WinDiaTweaks",
+                   L"WinDiaTweaks by zioder and contributors (MIT), inspired by DiaTweaks by Jace. Unofficial, not affiliated with The Browser Company.",
+                   L"Open on GitHub", [] { ShellExecuteW(nullptr, L"open", L"https://github.com/zioder/WinDiaTweaks", nullptr, nullptr, SW_SHOWNORMAL); })}));
 
     scroll.Content(stack);
     root.Children().Append(scroll);
@@ -1244,19 +1383,23 @@ static void SyncToggles() {
     if (auto box = t_presetBox.get())
         if (box.SelectedIndex() != PresetIndex()) box.SelectedIndex(PresetIndex());
     SyncRestartButtons();
+    SyncSwatches();
     t_syncing = false;
 }
 
+static bool IsItem(const muxc::NavigationViewItem& item, const muxc::NavigationViewSelectionChangedEventArgs& a) {
+    if (!item) return false;
+    if (auto c = a.SelectedItemContainer()) return c == item;
+    return a.SelectedItem() == item;
+}
 static bool IsOurs(const NavHook& h, const muxc::NavigationViewSelectionChangedEventArgs& a) {
-    if (!h.item) return false;
-    if (auto c = a.SelectedItemContainer()) return c == h.item;
-    return a.SelectedItem() == h.item;
+    return IsItem(h.item, a) || IsItem(h.macItem, a);
 }
 
 static void RebuildShownPages() {
     for (auto& h : t_navs)
         if (auto nav = h.nav.get(); nav && h.page && nav.Content() == h.page) {
-            h.page = BuildPage(h);
+            h.page = h.macShown ? BuildMacPage(h) : BuildPage(h);
             nav.Content(h.page);
         }
 }
@@ -1279,12 +1422,21 @@ static void HookNav(InstanceHandle navH) {
     item.Icon(icon);
     item.Tag(box_value(L"patches"));
 
+    muxc::NavigationViewItem macItem;
+    macItem.Name(L"diatweaksMacLook");
+    macItem.Content(box_value(L"macOS Look"));
+    muxc::FontIcon macIcon;
+    macIcon.Glyph(L"\xE771");  // (personalize)
+    macItem.Icon(macIcon);
+    macItem.Tag(box_value(L"maclook"));
+
     try {
         auto items = nav.MenuItems();
         uint32_t at = items.Size();
         for (uint32_t i = 0; i < items.Size(); i++)
             if (auto fe = items.GetAt(i).try_as<mux::FrameworkElement>(); fe && fe.Name() == L"advanced") at = i + 1;
         items.InsertAt(at, item);
+        items.InsertAt(at + 1, macItem);
     } catch (winrt::hresult_error const& e) {
         Log("Patches: can't add to Settings menu (0x%08lx)", (unsigned long)e.code());
         return;
@@ -1293,6 +1445,7 @@ static void HookNav(InstanceHandle navH) {
     NavHook hook;
     hook.nav = winrt::make_weak(nav);
     hook.item = item;
+    hook.macItem = macItem;
     hook.handle = navH;
     t_navs.push_back(hook);
 
@@ -1306,7 +1459,8 @@ static void HookNav(InstanceHandle navH) {
                 auto cur = sender.Content();
                 if (!h.page || cur != h.page) h.saved = cur;
                 if (auto c = cur.try_as<mux::DependencyObject>()) CaptureCardLook(c);
-                h.page = BuildPage(h);
+                h.macShown = IsItem(h.macItem, a);
+                h.page = h.macShown ? BuildMacPage(h) : BuildPage(h);
                 sender.Content(h.page);
             } else if (h.page && sender.Content() == h.page) {
                 sender.Content(h.saved);  // Dia switched pages inside its own content; show it again
@@ -8676,7 +8830,12 @@ static void UpdateCaptionButtons(const std::function<bool(const mux::FrameworkEl
                 break;
             }
         GlueCaptionButtons(fe, barH);
-        bool hide = always || toolbarHidden(fe);
+        bool mac = false;  // macOS Look: the red/yellow/green buttons in this window's sidebar replace them
+        try {
+            mac = Mac_OwnsWindowButtons(winrt::get_abi(root.as<wf::IUnknown>()));
+        } catch (...) {
+        }
+        bool hide = always || mac || toolbarHidden(fe);
         if (hide != c.hidden) SetCaptionHidden(c, hide, !always);
     }
 }
@@ -9423,6 +9582,8 @@ bool Ui_Tick() {
         UpdateTidyTabs();
         stage = "media";
         Media_Tick();
+        stage = "mac";
+        Mac_Tick();
         if (tick % 3 == 0) {
             stage = "look";
             UpdateWindowMaterial();

@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <xamlOM.h>
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <utility>
@@ -93,6 +94,20 @@ void History_Tick();
 // ---- provided by media.cpp (Media Controls: a card for tabs playing in the background)
 // Runs every timer tick on each UI thread.
 void Media_Tick();
+
+// ---- provided by mac.cpp (macOS Look: Mac window buttons, chevrons, Chat bubble, shadows, Mac controls)
+// Runs every timer tick on each UI thread.
+void Mac_Tick();
+// True while the Mac window buttons show in this window (its XamlRoot's IUnknown): Windows' own hide.
+bool Mac_OwnsWindowButtons(void* xamlRoot);
+// The Mac accent as 0xAARRGGBB, while Mac controls are on (the media player's progress bar uses it).
+bool Mac_SliderAccent(uint32_t& argb);
+struct MacAccent {
+    const wchar_t* key;
+    const wchar_t* label;
+    uint32_t argb;
+};
+const MacAccent* Mac_Accents(size_t& count);
 
 // ---- provided by peek.cpp (the Peek tweak: hold on a link to preview it)
 // Runs every timer tick on each UI thread.

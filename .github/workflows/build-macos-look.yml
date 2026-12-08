@@ -1,0 +1,41 @@
+name: Build (macOS Look)
+
+# Builds WinDiaTweaks with the macOS Look on every push, and on demand (Actions > Build (macOS Look) >
+# Run workflow). The result is a zip under the run's "Artifacts": extract it and run
+#   .\diatweaks.exe install
+# No Dia and no Visual Studio needed on your PC: GitHub's Windows machine builds it.
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      WDT_WINMD: nuget  # no Dia on the runner: WinUI's metadata comes from NuGet
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build
+        shell: cmd
+        run: |
+          set "WDT_VERSION=macos-look-%GITHUB_RUN_NUMBER%"
+          call build.cmd
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $files = New-Item -ItemType Directory -Force dist/WinDiaTweaks-macOS
+          Copy-Item bin/diatweaks.exe, bin/DiaLauncher.exe, bin/DiaTweaksTap.dll, tweaks.conf, uninstall.cmd, LICENSE $files
+          & bin/diatweaks.exe version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WinDiaTweaks-macOS
+          path: dist/WinDiaTweaks-macOS

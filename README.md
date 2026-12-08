@@ -1,5 +1,12 @@
 # WinDiaTweaks
 
+> **This copy adds a "macOS Look"** (Settings → macOS Look): red/yellow/green window buttons in the sidebar,
+> thin back/forward chevrons, a filled Chat bubble, very soft shadows under the new tab box and the selected
+> tab, Mac-style sliders, switches and menus, and macOS's accent colors. One switch turns it all on or off.
+> The code is in `src/mac.cpp`. It's built on WinDiaTweaks by [zioder](https://github.com/zioder/WinDiaTweaks)
+> and contributors (MIT license, kept below), which is inspired by [DiaTweaks](https://github.com/JaceThings/DiaTweaks) by Jace.
+> Unofficial; not affiliated with The Browser Company or with the WinDiaTweaks authors.
+
 
 <img width="2557" height="1597" alt="image" src="https://github.com/user-attachments/assets/5331dcf8-cc89-49fb-889d-0d0a1ab7427a" />
 

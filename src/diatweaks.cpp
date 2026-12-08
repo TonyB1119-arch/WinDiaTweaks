@@ -623,7 +623,12 @@ namespace wdm = winrt::Windows::Management::Deployment;
 namespace wweb = winrt::Windows::Web::Http;
 using winrt::Windows::Foundation::Uri;
 
-static const wchar_t kRepo[] = L"zioder/WinDiaTweaks";
+// The GitHub repo whose releases Settings > Patches > Updates offers: the one this build came from (CI writes
+// it into version.h), so a fork's builds update from the fork.
+#ifndef WDT_REPO
+#define WDT_REPO L"zioder/WinDiaTweaks"
+#endif
+static const wchar_t kRepo[] = WDT_REPO;
 static const wchar_t kZip[] = L"WinDiaTweaks.zip";
 static const wchar_t kDiaFamily[] = L"TheBrowserCompany.Dia_ttt1ap7aakyb4";
 

@@ -1288,6 +1288,8 @@ void ApplyTheme(Card& c, const Theme& t) {
     c.art.Background(Solid(t.artBg));
     c.track.Background(Solid(t.track));
     c.fill.Background(Solid(t.fill));
+    if (uint32_t argb = 0; Mac_SliderAccent(argb))  // macOS Look: the bar fills in the Mac accent
+        c.fill.Background(Solid({(uint8_t)(argb >> 24), (uint8_t)(argb >> 16), (uint8_t)(argb >> 8), (uint8_t)argb}));
     c.elapsed.Foreground(Solid(t.text2));
     c.left.Foreground(Solid(t.text2));
     for (auto* b : {&c.open, &c.prev, &c.play, &c.next, &c.mute, &c.close}) b->Theme_(t);
