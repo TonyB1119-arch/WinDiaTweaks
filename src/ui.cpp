@@ -1346,7 +1346,7 @@ static mux::FrameworkElement BuildMacPage(NavHook& hook) {
     stack.Children().Append(Section(L"Theme", {AccentRow()}));
     stack.Children().Append(Section(L"Window", rows({L"macTrafficLights", L"macLightsInactive"})));
     stack.Children().Append(Section(L"Toolbar", rows({L"macNavIcons", L"macChatIcon"})));
-    stack.Children().Append(Section(L"Look and feel", rows({L"macShadows", L"macControls"})));
+    stack.Children().Append(Section(L"Look and feel", rows({L"macShadows", L"macControls", L"macSmoothCorners"})));
     stack.Children().Append(Section(
         L"About",
         {ButtonRow(L"\xE946", L"Built on WinDiaTweaks",

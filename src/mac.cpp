@@ -15,6 +15,8 @@
 // Built on WinDiaTweaks (MIT, zioder and contributors), inspired by JaceThings/DiaTweaks for macOS.
 
 #include <unknwn.h>
+#include <d2d1.h>
+#include <windows.graphics.interop.h>
 #undef GetCurrentTime
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -22,6 +24,10 @@
 #include <winrt/Windows.Foundation.Numerics.h>
 #include <winrt/Microsoft.UI.h>
 #include <winrt/Microsoft.UI.Content.h>
+#include <winrt/Windows.Graphics.h>
+#include <winrt/Microsoft.UI.Composition.h>
+#include <winrt/Microsoft.UI.Xaml.Hosting.h>
+#include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
@@ -31,7 +37,11 @@
 #include <winrt/Microsoft.UI.Xaml.Shapes.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 
+#include <algorithm>
 #include <atomic>
+#include <fstream>
+#include <set>
+#include <unordered_map>
 #include <cmath>
 #include <functional>
 #include <map>
@@ -185,6 +195,8 @@ struct Lights {
     winrt::weak_ref<muxc::StackPanel> panel;
     winrt::Windows::Foundation::Numerics::float3 logoTranslation{};  // Dia's own, put back when off
     bool hover = false, inactive = false, dark = false;
+    bool confirmed = false;  // seen on screen, inside the window: only then do Windows' buttons hide
+    int age = 0;             // ticks since added (the report is written once they've settled)
     Light l[3];
 };
 static thread_local std::vector<Lights> t_lights;
@@ -216,7 +228,7 @@ static void WindowCommand(const mux::FrameworkElement& from, int which) {
     PostMessageW(top, WM_SYSCOMMAND, cmd, 0);
 }
 
-static void PaintLights(Lights& s) {
+static void PaintLights(Lights& s) try {  // (also runs from pointer events: nothing may escape)
     bool gray = s.inactive && !s.hover && Engine_TweakValue(L"macLightsInactive") != L"color";
     for (auto& l : s.l) {
         auto dot = l.dot.get();
@@ -242,6 +254,7 @@ static void PaintLights(Lights& s) {
         glyph.Fill(solid ? muxm::Brush(gb) : none);
         glyph.Opacity(s.hover ? 1.0 : 0.0);
     }
+} catch (...) {
 }
 
 static void RepaintAll() {
@@ -403,6 +416,22 @@ static void PlaceLights(Lights& s, const mux::FrameworkElement& logo) {
     }
 }
 
+static void ReportLights(Lights& s);
+
+// The buttons really show: laid out, not hidden, and inside the window.
+static bool LightsOnScreen(Lights& s) {
+    try {
+        auto p = s.panel.get();
+        auto dot = s.l[0].dot.get();
+        if (!p || !dot || dot.ActualWidth() < 1 || !Shown(p) || !p.XamlRoot()) return false;
+        auto at = dot.TransformToVisual(nullptr).TransformPoint({0, 0});
+        auto sz = p.XamlRoot().Size();
+        return at.X >= 0 && at.Y >= 0 && at.X + 12 <= sz.Width && at.Y + 12 <= sz.Height;
+    } catch (...) {
+        return false;
+    }
+}
+
 static void UpdateLights() {
     bool on = MacOn(L"macTrafficLights");
     if (!on) {
@@ -442,6 +471,8 @@ static void UpdateLights() {
         }
         if (!s->panel.get()) continue;
         PlaceLights(*s, logo);
+        if (!s->confirmed) s->confirmed = LightsOnScreen(*s);
+        if (++s->age == 20) ReportLights(*s);
         HWND hwnd = TopOf(header);
         bool inactive = hwnd && fgRoot != hwnd && fg != hwnd;
         bool dark = header.ActualTheme() == mux::ElementTheme::Dark;
@@ -468,7 +499,8 @@ bool Mac_OwnsWindowButtons(void* xamlRoot) {
         auto p = s.panel.get();
         if (!p) continue;
         try {
-            if (Identity(p.XamlRoot()) == xamlRoot) return true;  // (sidebar open or closed: always the Mac ones)
+            // (sidebar open or closed: always the Mac ones, once they've been seen working in this window)
+            if (s.confirmed && Identity(p.XamlRoot()) == xamlRoot) return true;
         } catch (...) {
         }
     }
@@ -548,14 +580,33 @@ static const wchar_t* kBubbleXaml =
     L"Data='M8,1.6 C3.9,1.6 1,4.2 1,7.4 C1,9.2 1.9,10.8 3.4,11.9 L2.7,14.6 L6,12.9 C6.6,13.1 7.3,13.2 8,13.2 "
     L"C12.1,13.2 15,10.6 15,7.4 C15,4.2 12.1,1.6 8,1.6 Z'/>";
 
+static const wchar_t* kBubbleName = L"diatweaksMacChatBubble";
+
+// Our bubbles under an element (normally one; more only if something went wrong).
+static std::vector<muxsh::Path> BubblesIn(const mux::DependencyObject& root) {
+    std::vector<muxsh::Path> out;
+    FindIn(root, [&](const mux::DependencyObject& d) {
+        if (auto p = d.try_as<muxsh::Path>(); p && p.Name() == kBubbleName) out.push_back(p);
+        return false;
+    });
+    return out;
+}
+
+static void RemoveFromParent(const mux::UIElement& el) {
+    if (auto parent = muxm::VisualTreeHelper::GetParent(el).try_as<muxc::Panel>()) {
+        uint32_t i;
+        if (parent.Children().IndexOf(el, i)) parent.Children().RemoveAt(i);
+    }
+}
+
 static void ForgetChat(ChatIcon& c) {
     try {
-        if (auto b = c.button.get(); b && c.fgToken) b.UnregisterPropertyChangedCallback(muxc::Control::ForegroundProperty(), c.fgToken);
-        if (auto bub = c.bubble.get())
-            if (auto parent = muxm::VisualTreeHelper::GetParent(bub).try_as<muxc::Panel>()) {
-                uint32_t i;
-                if (parent.Children().IndexOf(bub, i)) parent.Children().RemoveAt(i);
-            }
+        auto b = c.button.get();
+        if (b && c.fgToken) b.UnregisterPropertyChangedCallback(muxc::Control::ForegroundProperty(), c.fgToken);
+        if (b)
+            for (auto& bub : BubblesIn(b)) RemoveFromParent(bub);
+        else if (auto bub = c.bubble.get())
+            RemoveFromParent(bub);
         if (auto o = c.original.get()) o.Visibility(c.originalVis);
     } catch (...) {
     }
@@ -580,29 +631,38 @@ static void UpdateChatIcon() {
         if (!host || !host.IsLoaded()) continue;
         auto btn = ChatButtonIn(host);
         if (!btn) continue;
-        bool known = false;
+        // Exactly one bubble per button: extras (from Dia moving or rebuilding the button) go.
+        auto have = BubblesIn(btn);
+        for (size_t i = 1; i < have.size(); i++) RemoveFromParent(have[i]);
+        ChatIcon* known = nullptr;
         for (auto& c : t_chat)
-            if (c.button.get() == btn && c.bubble.get()) known = true;
-        if (known) continue;
+            if (c.button.get() == btn) known = &c;
+        if (known && !have.empty()) {
+            // Keep Dia's own icon hidden (Dia may show it again when the button changes state).
+            if (auto o = known->original.get(); o && o.Visibility() != mux::Visibility::Collapsed)
+                o.Visibility(mux::Visibility::Collapsed);
+            continue;
+        }
         // Dia's icon: of the icon-like elements in the button (font glyph, path, picture), the biggest one
-        // that's actually on screen (the button also holds hidden alternates, e.g. for other states).
+        // that's on screen (the button also holds hidden alternates, e.g. for other states). Never ours.
         mux::FrameworkElement icon{nullptr};
         double area = 0;
         muxc::TextBlock label{nullptr};
         FindIn(btn, [&](const mux::DependencyObject& d) {
             if (auto tb = d.try_as<muxc::TextBlock>(); tb && !label && !tb.Text().empty()) label = tb;
+            auto fe = d.try_as<mux::FrameworkElement>();
+            if (!fe || fe.Name() == kBubbleName) return false;
             bool iconish = d.try_as<muxc::FontIcon>() || d.try_as<muxc::PathIcon>() || d.try_as<muxc::BitmapIcon>() ||
                            d.try_as<muxc::ImageIcon>() || d.try_as<muxc::AnimatedIcon>() || d.try_as<muxc::Image>() ||
                            d.try_as<muxsh::Path>();
-            auto fe = d.try_as<mux::FrameworkElement>();
-            if (iconish && fe && Shown(fe) && fe.Opacity() > 0.05 && fe.ActualWidth() * fe.ActualHeight() > area) {
+            if (iconish && Shown(fe) && fe.Opacity() > 0.05 && fe.ActualWidth() * fe.ActualHeight() > area) {
                 area = fe.ActualWidth() * fe.ActualHeight();
                 icon = fe;
             }
             return false;  // (look at everything)
         });
         if (!icon || area < 16) continue;  // (not laid out yet)
-        // A Path inside an icon control: replace the whole control, not just its shape.
+        // A shape inside an icon control: replace the whole control, not just its shape.
         for (auto up = muxm::VisualTreeHelper::GetParent(icon); up && up != btn; up = muxm::VisualTreeHelper::GetParent(up))
             if (up.try_as<muxc::IconElement>() || up.try_as<muxc::AnimatedIcon>()) icon = up.as<mux::FrameworkElement>();
         auto parent = muxm::VisualTreeHelper::GetParent(icon).try_as<muxc::Panel>();
@@ -611,8 +671,14 @@ static void UpdateChatIcon() {
             if (!told) told = true, Log("mac: Chat icon not replaced, its parent isn't a panel: %s", Chain(icon, 6).c_str());
             continue;
         }
-        auto bubble = LoadXaml(kBubbleXaml).try_as<muxsh::Path>();
+        if (known) {  // (its bubble went missing: start this button over)
+            ForgetChat(*known);
+            std::erase_if(t_chat, [&](const ChatIcon& c) { return &c == known; });
+            known = nullptr;
+        }
+        muxsh::Path bubble = have.empty() ? LoadXaml(kBubbleXaml).try_as<muxsh::Path>() : have[0];
         if (!bubble) continue;
+        bubble.Name(kBubbleName);
         double size = icon.ActualWidth() > 0 ? icon.ActualWidth() : 16;
         bubble.Width(size);
         bubble.Height(size);
@@ -621,15 +687,16 @@ static void UpdateChatIcon() {
         bubble.HorizontalAlignment(icon.HorizontalAlignment());
         bubble.IsHitTestVisible(false);
         // Same color as the "Chat" text next to it: black on a light toolbar, white on a dark one.
-        muxm::Brush ink = label ? label.Foreground() : btn.Foreground();
-        bubble.Fill(ink);
-        if (auto g = parent.try_as<muxc::Grid>()) {
-            muxc::Grid::SetRow(bubble, muxc::Grid::GetRow(icon));
-            muxc::Grid::SetColumn(bubble, muxc::Grid::GetColumn(icon));
+        bubble.Fill(label ? label.Foreground() : btn.Foreground());
+        if (have.empty()) {
+            if (parent.try_as<muxc::Grid>()) {
+                muxc::Grid::SetRow(bubble, muxc::Grid::GetRow(icon));
+                muxc::Grid::SetColumn(bubble, muxc::Grid::GetColumn(icon));
+            }
+            uint32_t at = 0;
+            parent.Children().IndexOf(icon, at);
+            parent.Children().InsertAt(at, bubble);
         }
-        uint32_t at = 0;
-        parent.Children().IndexOf(icon, at);
-        parent.Children().InsertAt(at, bubble);
         ChatIcon c;
         c.button = winrt::make_weak(btn);
         c.original = winrt::make_weak(icon);
@@ -646,10 +713,10 @@ static void UpdateChatIcon() {
                                                             else if (auto b = d.try_as<muxc::Control>()) p.Fill(b.Foreground());
                                                         });
         t_chat.push_back(c);
-        Log("mac: Chat icon replaced");
+        Log("mac: Chat icon replaced (%s)", Chain(icon, 3).c_str());
     }
     for (auto it = t_chat.begin(); it != t_chat.end();) {
-        if (!it->button.get() || !it->bubble.get()) {
+        if (!it->button.get()) {
             ForgetChat(*it);
             it = t_chat.erase(it);
         } else
@@ -855,14 +922,14 @@ static mux::ResourceDictionary BuildResources(uint32_t accent) {
     d.ThemeDictionaries().Insert(box_value(L"Dark"), dark);
     // Shapes and sizes are the same in both themes.
     put(d, L"ControlCornerRadius", box_value(mux::CornerRadius{6, 6, 6, 6}));
-    put(d, L"OverlayCornerRadius", box_value(mux::CornerRadius{10, 10, 10, 10}));
+    put(d, L"OverlayCornerRadius", box_value(mux::CornerRadius{14, 14, 14, 14}));
     put(d, L"SliderTrackThemeHeight", box_value(4.0));
     // The knob: a white pill (a long squircle), like macOS's media sliders, with no inner dot.
     put(d, L"SliderHorizontalThumbWidth", box_value(24.0));
-    put(d, L"SliderHorizontalThumbHeight", box_value(14.0));
-    put(d, L"SliderVerticalThumbWidth", box_value(14.0));
+    put(d, L"SliderHorizontalThumbHeight", box_value(17.0));
+    put(d, L"SliderVerticalThumbWidth", box_value(17.0));
     put(d, L"SliderVerticalThumbHeight", box_value(24.0));
-    put(d, L"SliderThumbCornerRadius", box_value(mux::CornerRadius{7, 7, 7, 7}));
+    put(d, L"SliderThumbCornerRadius", box_value(mux::CornerRadius{8.5, 8.5, 8.5, 8.5}));
     put(d, L"SliderInnerThumbWidth", box_value(0.0));
     put(d, L"SliderInnerThumbHeight", box_value(0.0));
     // Text boxes (the tab search box too): an even, thin border that turns the accent when focused,
@@ -911,26 +978,637 @@ static void UpdateResources() {
     }
 }
 
+// ---------------------------------------------------------------- report (mac-probe.txt)
+// What the add-on finds in Dia, written next to tap.log: the sidebar header (with our buttons), the Chat
+// button and each kind of popup the first time it opens. Sent back, it shows exactly how Dia builds them.
+
+static std::mutex g_reportLock;
+static bool g_reportStarted = false;
+static size_t g_reportBytes = 0;
+static std::set<std::wstring> g_reported;
+
+static bool Reported(const std::wstring& key) {
+    std::lock_guard l(g_reportLock);
+    return g_reported.count(key) > 0 || g_reported.size() >= 30;
+}
+
+static void Report(const std::wstring& key, const std::string& body) {
+    std::lock_guard l(g_reportLock);
+    if (g_reported.count(key) || g_reported.size() >= 30 || g_reportBytes > 800000) return;
+    g_reported.insert(key);
+    std::ofstream f(Engine_Dir() + L"\\mac-probe.txt", std::ios::binary | (g_reportStarted ? std::ios::app : std::ios::trunc));
+    g_reportStarted = true;
+    std::string text = "==== " + U8(key) + "\n" + body + "\n";
+    f << text;
+    g_reportBytes += text.size();
+}
+
+static void Describe(std::string& o, const mux::DependencyObject& d, int depth, int& budget) {
+    if (!d || budget <= 0 || depth > 16) return;
+    budget--;
+    std::wstring t(winrt::get_class_name(d));
+    if (auto dot = t.rfind(L'.'); dot != std::wstring::npos) t = t.substr(dot + 1);
+    std::string line(depth * 2, ' ');
+    line += U8(t);
+    if (auto fe = d.try_as<mux::FrameworkElement>()) {
+        if (!fe.Name().empty()) line += " #" + U8(std::wstring(fe.Name()));
+        char b[256];
+        auto off = fe.ActualOffset();
+        auto tr = fe.Translation();
+        snprintf(b, sizeof b, " %s op=%.2f size=%.0fx%.0f off=%.0f,%.0f row=%d col=%d", fe.Visibility() == mux::Visibility::Visible ? "V" : "C",
+                 fe.Opacity(), fe.ActualWidth(), fe.ActualHeight(), off.x, off.y, muxc::Grid::GetRow(fe), muxc::Grid::GetColumn(fe));
+        line += b;
+        try {
+            auto at = fe.TransformToVisual(nullptr).TransformPoint({0, 0});
+            snprintf(b, sizeof b, " at=%.0f,%.0f", at.X, at.Y);
+            line += b;
+        } catch (...) {
+        }
+        if (tr.x || tr.y || tr.z) snprintf(b, sizeof b, " transl=%.0f,%.0f,%.0f", tr.x, tr.y, tr.z), line += b;
+        muxm::Brush bg{nullptr};
+        mux::CornerRadius cr{};
+        if (auto x = d.try_as<muxc::Border>()) bg = x.Background(), cr = x.CornerRadius();
+        else if (auto x = d.try_as<muxc::Control>()) bg = x.Background(), cr = x.CornerRadius();
+        else if (auto x = d.try_as<muxc::Grid>()) bg = x.Background(), cr = x.CornerRadius();
+        else if (auto x = d.try_as<muxc::Panel>()) bg = x.Background();
+        if (auto sc = bg.try_as<muxm::SolidColorBrush>())
+            snprintf(b, sizeof b, " bg=%02x%02x%02x%02x", sc.Color().A, sc.Color().R, sc.Color().G, sc.Color().B), line += b;
+        else if (bg)
+            line += " bg=" + U8(std::wstring(winrt::get_class_name(bg)));
+        if (cr.TopLeft) snprintf(b, sizeof b, " radius=%.0f", cr.TopLeft), line += b;
+        if (fe.Clip()) line += " clip";
+        if (!fe.IsHitTestVisible()) line += " nohit";
+        if (auto tb = d.try_as<muxc::TextBlock>()) line += " \"" + U8(std::wstring(tb.Text()).substr(0, 40)) + "\"";
+        if (auto tx = d.try_as<muxc::TextBox>()) line += " placeholder=\"" + U8(std::wstring(tx.PlaceholderText()).substr(0, 40)) + "\"";
+        if (auto fi = d.try_as<muxc::FontIcon>()) snprintf(b, sizeof b, " glyph=%04x", fi.Glyph().empty() ? 0 : (unsigned)fi.Glyph()[0]), line += b;
+    }
+    o += line + "\n";
+    int n = muxm::VisualTreeHelper::GetChildrenCount(d);
+    for (int i = 0; i < n; i++) Describe(o, muxm::VisualTreeHelper::GetChild(d, i), depth + 1, budget);
+}
+
+static std::string Tree(const mux::DependencyObject& root, int budget = 400) {
+    std::string o;
+    Describe(o, root, 0, budget);
+    return o;
+}
+
+static void ReportLights(Lights& s) {
+    auto header = s.header.get();
+    if (!header || Reported(L"sidebar header")) return;
+    std::string body = "logo: " + (s.logo.get() ? Chain(s.logo.get(), 8) : std::string("?")) + "\n";
+    body += std::string("on screen: ") + (s.confirmed ? "yes" : "no") + "\n";
+    body += Tree(header, 300);
+    Report(L"sidebar header", body);
+}
+
+// ---------------------------------------------------------------- Apple-style smooth corners
+// WinUI's CornerRadius is a plain circular arc. Apple's corners ease into the straight edges ("corner
+// smoothing"): the curve starts earlier and has no sudden change in curvature. Done here as a
+// composition clip shaped by a Direct2D path, rebuilt when the element changes size.
+
+struct SquircleSource
+    : winrt::implements<SquircleSource, winrt::Windows::Graphics::IGeometrySource2D, ABI::Windows::Graphics::IGeometrySource2DInterop> {
+    winrt::com_ptr<ID2D1Geometry> geometry;
+    IFACEMETHODIMP GetGeometry(ID2D1Geometry** value) override {
+        if (!value) return E_POINTER;
+        geometry.copy_to(value);
+        return S_OK;
+    }
+    IFACEMETHODIMP TryGetGeometryUsingFactory(ID2D1Factory*, ID2D1Geometry** value) override {
+        if (value) *value = nullptr;
+        return E_NOTIMPL;
+    }
+};
+
+static ID2D1Factory* D2D() {
+    static winrt::com_ptr<ID2D1Factory> f;
+    static std::once_flag once;
+    std::call_once(once, [] { D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, __uuidof(ID2D1Factory), nullptr, f.put_void()); });
+    return f.get();
+}
+
+// A rounded rectangle whose corners start 1.53 × r from the corner and ease in (like iOS / macOS), each
+// corner with its own radius (0 = square), inset by `in` on every side (for drawing an outline).
+struct Radii {
+    float tl = 0, tr = 0, br = 0, bl = 0;
+    float Max() const { return (std::max)((std::max)(tl, tr), (std::max)(br, bl)); }
+};
+
+static winrt::com_ptr<ID2D1Geometry> SquirclePath(float w, float h, Radii r, float in = 0) {
+    winrt::com_ptr<ID2D1PathGeometry> path;
+    auto f = D2D();
+    if (!f || FAILED(f->CreatePathGeometry(path.put()))) return nullptr;
+    winrt::com_ptr<ID2D1GeometrySink> sink;
+    if (FAILED(path->Open(sink.put()))) return nullptr;
+    float x0 = in, y0 = in, x1 = w - in, y1 = h - in;
+    float half = (std::min)(x1 - x0, y1 - y0) / 2;
+    auto len = [&](float rad) { return (std::max)(0.0f, (std::min)((rad - in) * 1.528f, half)); };
+    float a = len(r.tl), b = len(r.tr), c = len(r.br), d = len(r.bl);
+    const float kk = 0.36f;  // how close to the corner the curve's handles sit
+    auto pt = [](float x, float y) { return D2D1::Point2F(x, y); };
+    auto bez = [&](float ax, float ay, float bx, float by, float cx, float cy) {
+        sink->AddBezier(D2D1::BezierSegment(pt(ax, ay), pt(bx, by), pt(cx, cy)));
+    };
+    sink->BeginFigure(pt(x0 + a, y0), D2D1_FIGURE_BEGIN_FILLED);
+    sink->AddLine(pt(x1 - b, y0));
+    if (b > 0) bez(x1 - b * kk, y0, x1, y0 + b * kk, x1, y0 + b);
+    sink->AddLine(pt(x1, y1 - c));
+    if (c > 0) bez(x1, y1 - c * kk, x1 - c * kk, y1, x1 - c, y1);
+    sink->AddLine(pt(x0 + d, y1));
+    if (d > 0) bez(x0 + d * kk, y1, x0, y1 - d * kk, x0, y1 - d);
+    sink->AddLine(pt(x0, y0 + a));
+    if (a > 0) bez(x0, y0 + a * kk, x0 + a * kk, y0, x0 + a, y0);
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+    if (FAILED(sink->Close())) return nullptr;
+    return path.as<ID2D1Geometry>();
+}
+
+namespace comp = winrt::Microsoft::UI::Composition;
+using ECP = winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview;
+
+static comp::CompositionPathGeometry PathGeometry(const comp::Compositor& c, const winrt::com_ptr<ID2D1Geometry>& geo) {
+    auto src = winrt::make_self<SquircleSource>();
+    src->geometry = geo;
+    return c.CreatePathGeometry(comp::CompositionPath(src.as<winrt::Windows::Graphics::IGeometrySource2D>()));
+}
+
+// What an element draws with: its corner radii, and its outline (if it has an even one).
+static bool ReadShape(const mux::DependencyObject& d, Radii& r, mux::DependencyProperty& brushDp, double& thick) {
+    mux::CornerRadius cr{};
+    mux::Thickness t{};
+    brushDp = nullptr;
+    if (auto x = d.try_as<muxc::Border>()) cr = x.CornerRadius(), t = x.BorderThickness(), brushDp = muxc::Border::BorderBrushProperty();
+    else if (auto x = d.try_as<muxc::Grid>()) cr = x.CornerRadius(), t = x.BorderThickness(), brushDp = muxc::Grid::BorderBrushProperty();
+    else if (auto x = d.try_as<muxc::ContentPresenter>()) cr = x.CornerRadius(), t = x.BorderThickness(), brushDp = muxc::ContentPresenter::BorderBrushProperty();
+    else if (auto x = d.try_as<muxc::StackPanel>()) cr = x.CornerRadius(), t = x.BorderThickness(), brushDp = muxc::StackPanel::BorderBrushProperty();
+    else return false;
+    r = {(float)cr.TopLeft, (float)cr.TopRight, (float)cr.BottomRight, (float)cr.BottomLeft};
+    bool even = t.Left == t.Top && t.Top == t.Right && t.Right == t.Bottom;
+    if (!even) return false;  // (a one-sided line, e.g. a separator: leave it)
+    thick = t.Left;
+    return true;
+}
+
+static muxm::SolidColorBrush ClearBrush() {
+    static thread_local muxm::SolidColorBrush b{nullptr};
+    if (!b) b = muxm::SolidColorBrush(Color{0, 0, 0, 0});
+    return b;
+}
+
+struct Smoothed {
+    winrt::weak_ref<mux::FrameworkElement> el;
+    winrt::event_token sized{};
+    // Outline, redrawn along the smooth curve (Dia's own is made see-through, or the clip would cut its corners).
+    mux::DependencyProperty brushDp{nullptr};
+    wf::IInspectable savedBrush{nullptr};
+    int64_t brushToken = 0;
+    double thick = 0;
+    Color stroke{};
+    bool outline = false;
+    comp::ShapeVisual shape{nullptr};
+};
+static thread_local std::unordered_map<void*, Smoothed> t_smoothed;  // by element identity
+static thread_local std::set<void*> t_smoothSeen;  // elements already looked at (smoothed or not)
+
+static void ApplySmoothNow(Smoothed& s) {
+    auto fe = s.el.get();
+    if (!fe) return;
+    float w = (float)fe.ActualWidth(), h = (float)fe.ActualHeight();
+    if (w < 2 || h < 2) return;
+    Radii r;
+    mux::DependencyProperty dp{nullptr};
+    double thick = 0;
+    if (!ReadShape(fe, r, dp, thick) || r.Max() <= 0) return;
+    auto visual = ECP::GetElementVisual(fe);
+    auto c = visual.Compositor();
+    auto geo = SquirclePath(w, h, r);
+    if (!geo) return;
+    visual.Clip(c.CreateGeometricClip(PathGeometry(c, geo)));
+    if (!s.outline) return;
+    float t = (float)s.thick;
+    auto line = SquirclePath(w, h, r, t / 2);
+    if (!line) return;
+    if (!s.shape) {
+        s.shape = c.CreateShapeVisual();
+        ECP::SetElementChildVisual(fe, s.shape);
+    }
+    s.shape.Size({w, h});
+    s.shape.Shapes().Clear();
+    auto sprite = c.CreateSpriteShape(PathGeometry(c, line));
+    sprite.StrokeBrush(c.CreateColorBrush(s.stroke));
+    sprite.StrokeThickness(t);
+    s.shape.Shapes().Append(sprite);
+}
+
+// (Runs from WinUI events too: nothing may escape into Dia.)
+static void ApplySmooth(Smoothed& s) {
+    try {
+        ApplySmoothNow(s);
+    } catch (...) {
+        static thread_local bool told = false;
+        if (!told) told = true, Log("mac: smooth corners: a shape couldn't be applied");
+    }
+}
+
+// Dia changed the outline's color (hover, focus, theme): take the new color, keep Dia's line hidden.
+static void OnBrush(const mux::DependencyObject& d) try {
+    auto it = t_smoothed.find(Identity(d));
+    if (it == t_smoothed.end() || !it->second.outline) return;
+    auto& s = it->second;
+    auto v = d.GetValue(s.brushDp).try_as<muxm::SolidColorBrush>();
+    if (!v || v == ClearBrush()) return;
+    s.savedBrush = v;
+    s.stroke = {(uint8_t)(v.Color().A * v.Opacity()), v.Color().R, v.Color().G, v.Color().B};
+    d.SetValue(s.brushDp, ClearBrush());
+    ApplySmooth(s);
+} catch (...) {
+}
+
+static void Smooth(const mux::FrameworkElement& fe) {
+    void* id = Identity(fe);
+    if (t_smoothed.count(id)) return;
+    t_smoothSeen.insert(id);
+    Radii r;
+    mux::DependencyProperty dp{nullptr};
+    double thick = 0;
+    if (!ReadShape(fe, r, dp, thick) || r.Max() <= 0) return;
+    if (fe.Clip()) return;  // (Dia clips it itself)
+    try {
+        if (ECP::GetElementVisual(fe).Clip()) return;  // (already clipped: Dia's or another tweak's)
+    } catch (...) {
+        return;
+    }
+    Smoothed s;
+    s.el = winrt::make_weak(fe);
+    s.brushDp = dp;
+    s.thick = thick;
+    if (thick > 0) {
+        auto v = fe.GetValue(dp).try_as<muxm::SolidColorBrush>();
+        bool visible = v && v.Color().A * v.Opacity() > 8;
+        bool childFree = !ECP::GetElementChildVisual(fe);
+        if (visible && childFree) {
+            s.outline = true;
+            s.savedBrush = LocalValue(fe, dp);
+            s.stroke = {(uint8_t)(v.Color().A * v.Opacity()), v.Color().R, v.Color().G, v.Color().B};
+            fe.SetValue(dp, ClearBrush());
+            s.brushToken = fe.RegisterPropertyChangedCallback(dp, [](mux::DependencyObject const& d, mux::DependencyProperty const&) { OnBrush(d); });
+        } else if (visible) {
+            return;  // (an outline we can't redraw: leave it round rather than cut its corners)
+        }
+    }
+    auto& placed = t_smoothed[id] = s;
+    ApplySmooth(placed);
+    placed.sized = fe.SizeChanged([id](wf::IInspectable const&, auto&&) {
+        if (auto it = t_smoothed.find(id); it != t_smoothed.end()) ApplySmooth(it->second);
+    });
+}
+
+static void Unsmooth(Smoothed& s) {
+    if (auto fe = s.el.get()) {
+        try {
+            fe.SizeChanged(s.sized);
+            ECP::GetElementVisual(fe).Clip(nullptr);
+            if (s.outline) {
+                if (s.brushToken) fe.UnregisterPropertyChangedCallback(s.brushDp, s.brushToken);
+                if (s.shape) ECP::SetElementChildVisual(fe, nullptr);
+                PutBack(fe, s.brushDp, s.savedBrush);
+            }
+        } catch (...) {
+        }
+    }
+}
+
+// Every rounded thing in Dia (buttons, highlights, the address bar, boxes, cards, popups, menus): Dia's
+// rounded borders and panels are found when they appear and given smooth corners. Circles and pills keep
+// theirs (they have no straight edge to ease into), and big containers (the page) are left alone.
+static void UpdateSmoothAll() {
+    static thread_local unsigned long long lastRev = 0;
+    auto rev = Engine_TreeRevision();
+    if (rev == lastRev) return;
+    lastRev = rev;
+    int added = 0;
+    std::vector<InstanceHandle> todo;
+    Engine_ForEachNode([&](const NodeRef& n) {
+        auto& t = n.type;
+        auto ends = [&](const wchar_t* suf) {
+            size_t l = wcslen(suf);
+            return t.size() >= l && t.compare(t.size() - l, l, suf) == 0;
+        };
+        if (ends(L"Controls.Border") || ends(L"Controls.Grid") || ends(L"Controls.ContentPresenter") || ends(L"Controls.StackPanel"))
+            todo.push_back(n.handle);
+    });
+    for (auto h : todo) {
+        if (added > 400 || t_smoothed.size() > 3000) break;  // (spread over later passes)
+        auto fe = Obj<mux::FrameworkElement>(h);
+        if (!fe) continue;
+        void* id = Identity(fe);
+        if (t_smoothSeen.count(id)) continue;
+        double w = fe.ActualWidth(), hh = fe.ActualHeight();
+        if (w < 6 || hh < 6) continue;  // (not laid out yet: next pass)
+        t_smoothSeen.insert(id);
+        if (w * hh > 700.0 * 700.0) continue;
+        if (fe.Name().size() >= 9 && std::wstring_view(fe.Name()).substr(0, 9) == L"diatweaks" && fe.Name() != L"diatweaksMacChatBubble") continue;
+        Radii r;
+        mux::DependencyProperty dp{nullptr};
+        double thick = 0;
+        if (!ReadShape(fe, r, dp, thick) || r.Max() < 3) continue;
+        if (r.Max() >= (std::min)(w, hh) / 2 - 0.5) continue;  // (a circle or a pill)
+        if (fe.Shadow()) continue;  // (floats with a shadow: a clip could cut it)
+        Smooth(fe);
+        added++;
+    }
+    if (t_smoothSeen.size() > 20000) t_smoothSeen.clear();  // (old elements are gone; re-check the live ones)
+}
+
+// ---------------------------------------------------------------- corner radii we change (put back when off)
+
+struct Radius {
+    winrt::weak_ref<mux::DependencyObject> el;
+    mux::DependencyProperty dp{nullptr};
+    wf::IInspectable saved{nullptr};
+};
+static thread_local std::vector<Radius> t_radii;
+
+static mux::DependencyProperty RadiusDp(const mux::DependencyObject& d) {
+    if (d.try_as<muxc::Border>()) return muxc::Border::CornerRadiusProperty();
+    if (d.try_as<muxc::Control>()) return muxc::Control::CornerRadiusProperty();
+    if (d.try_as<muxc::Grid>()) return muxc::Grid::CornerRadiusProperty();
+    if (d.try_as<muxc::StackPanel>()) return muxc::StackPanel::CornerRadiusProperty();
+    if (d.try_as<muxc::ContentPresenter>()) return muxc::ContentPresenter::CornerRadiusProperty();
+    return nullptr;
+}
+
+static void SetRadius(const mux::DependencyObject& d, double r) {
+    auto dp = RadiusDp(d);
+    if (!dp) return;
+    bool known = false;
+    for (auto& x : t_radii)
+        if (x.el.get() == d) known = true;
+    if (!known) t_radii.push_back({winrt::make_weak(d), dp, LocalValue(d, dp)});
+    auto cur = winrt::unbox_value_or<mux::CornerRadius>(d.GetValue(dp), mux::CornerRadius{});
+    if (std::abs(cur.TopLeft - r) > 0.1 || std::abs(cur.BottomRight - r) > 0.1) d.SetValue(dp, box_value(mux::CornerRadius{r, r, r, r}));
+}
+
+static void RestoreRadii() {
+    for (auto& x : t_radii)
+        if (auto d = x.el.get()) {
+            try {
+                PutBack(d, x.dp, x.saved);
+            } catch (...) {
+            }
+        }
+    t_radii.clear();
+}
+
+// ---------------------------------------------------------------- send buttons: round, like on the Mac
+
+static void UpdateSendButtons() {
+    for (auto h : Nodes(L"SubmitButton")) {
+        auto b = Obj<mux::FrameworkElement>(h);
+        if (!b || b.ActualHeight() < 8) continue;
+        double r = b.ActualHeight() / 2;
+        SetRadius(b, r);
+        // Its own background square inside (if Dia draws one) rounds the same.
+        FindIn(b, [&](const mux::DependencyObject& d) {
+            auto fe = d.try_as<mux::FrameworkElement>();
+            if (fe && fe != b && RadiusDp(d) && fe.ActualWidth() >= 0.8 * b.ActualWidth() && fe.ActualHeight() >= 0.8 * b.ActualHeight())
+                SetRadius(d, fe.ActualHeight() / 2);
+            return false;
+        });
+    }
+}
+
+// ---------------------------------------------------------------- popups (tab search, downloads, tab previews, media)
+
+struct StyledPopup {
+    winrt::weak_ref<muxc::Primitives::Popup> popup;
+    winrt::weak_ref<mux::FrameworkElement> surface;
+    wf::IInspectable savedBg{nullptr};
+    bool backdrop = false;
+    std::vector<std::pair<winrt::weak_ref<muxc::Border>, int64_t>> watched;  // (text box borders kept flat)
+};
+static thread_local std::vector<StyledPopup> t_popups;
+static const double kPopupRadius = 14;
+
+static std::wstring TextOf(const mux::DependencyObject& root) {
+    std::wstring all;
+    FindIn(root, [&](const mux::DependencyObject& d) {
+        if (auto tb = d.try_as<muxc::TextBlock>()) all += std::wstring(tb.Text()) + L"|";
+        else if (auto tx = d.try_as<muxc::TextBox>()) all += std::wstring(tx.PlaceholderText()) + L"|";
+        return all.size() > 600;
+    });
+    return all;
+}
+
+static bool Has(const std::wstring& hay, const wchar_t* needle) {
+    std::wstring a = hay, b = needle;
+    for (auto& c : a) c = towlower(c);
+    for (auto& c : b) c = towlower(c);
+    return a.find(b) != std::wstring::npos;
+}
+
+// The element that paints the popup's background: the first filled one about as big as the popup.
+static mux::FrameworkElement PopupSurface(const mux::FrameworkElement& child) {
+    double w = child.ActualWidth();
+    return FindIn(child, [&](const mux::DependencyObject& d) {
+               auto fe = d.try_as<mux::FrameworkElement>();
+               if (!fe || fe.ActualWidth() < 40 || fe.ActualWidth() < 0.85 * w) return false;
+               muxm::Brush bg{nullptr};
+               if (auto x = d.try_as<muxc::Border>()) bg = x.Background();
+               else if (auto x = d.try_as<muxc::Control>()) bg = x.Background();
+               else if (auto x = d.try_as<muxc::Panel>()) bg = x.Background();
+               if (!bg) return false;
+               if (auto sc = bg.try_as<muxm::SolidColorBrush>()) return sc.Color().A * sc.Opacity() > 5;
+               return true;  // (acrylic or another brush)
+           })
+        .try_as<mux::FrameworkElement>();
+}
+
+// Text boxes in a popup (the tab search box): no Windows underline or border, rounder.
+static void FlattenTextBoxes(StyledPopup& sp, const mux::FrameworkElement& child) {
+    FindIn(child, [&](const mux::DependencyObject& d) {
+        auto tb = d.try_as<muxc::TextBox>();
+        if (!tb) return false;
+        SetRadius(tb, 10);
+        auto border = FindIn(tb, [](const mux::DependencyObject& x) {
+                          auto b = x.try_as<muxc::Border>();
+                          return b && b.Name() == L"BorderElement";
+                      }).try_as<muxc::Border>();
+        if (border) {
+            SetRadius(border, 10);
+            auto flat = [](muxc::Border const& b) {
+                if (b.BorderThickness().Bottom != 0 || b.BorderThickness().Top != 0) b.BorderThickness({0, 0, 0, 0});
+            };
+            flat(border);
+            // Focus puts Windows' underline back (a visual state): flatten it again before it's drawn.
+            auto tok = border.RegisterPropertyChangedCallback(muxc::Border::BorderThicknessProperty(),
+                                                              [flat](mux::DependencyObject const& x, mux::DependencyProperty const&) {
+                                                                  try {
+                                                                      if (auto b = x.try_as<muxc::Border>(); b && MacOn(L"macControls")) flat(b);
+                                                                  } catch (...) {
+                                                                  }
+                                                              });
+            sp.watched.push_back({winrt::make_weak(border), tok});
+        }
+        return false;
+    });
+}
+
+static void Unstyle(StyledPopup& sp) {
+    try {
+        if (auto s = sp.surface.get(); s && sp.backdrop) {
+            if (auto b = s.try_as<muxc::Border>()) b.Background(sp.savedBg.try_as<muxm::Brush>());
+            else if (auto c = s.try_as<muxc::Control>()) c.Background(sp.savedBg.try_as<muxm::Brush>());
+            else if (auto p = s.try_as<muxc::Panel>()) p.Background(sp.savedBg.try_as<muxm::Brush>());
+        }
+        for (auto& [w, tok] : sp.watched)
+            if (auto b = w.get()) b.UnregisterPropertyChangedCallback(muxc::Border::BorderThicknessProperty(), tok);
+    } catch (...) {
+    }
+}
+
+static muxm::Brush SurfaceBrush(const mux::FrameworkElement& s) {
+    if (auto b = s.try_as<muxc::Border>()) return b.Background();
+    if (auto c = s.try_as<muxc::Control>()) return c.Background();
+    if (auto p = s.try_as<muxc::Panel>()) return p.Background();
+    return nullptr;
+}
+static void SetSurfaceBrush(const mux::FrameworkElement& s, const muxm::Brush& br) {
+    if (auto b = s.try_as<muxc::Border>()) b.Background(br);
+    else if (auto c = s.try_as<muxc::Control>()) c.Background(br);
+    else if (auto p = s.try_as<muxc::Panel>()) p.Background(br);
+}
+
+// Blur what's behind the popup (the downloads list): Windows' acrylic behind a see-through background.
+static void BlurBehind(StyledPopup& sp, const muxc::Primitives::Popup& popup, const mux::FrameworkElement& surface) {
+    auto old = SurfaceBrush(surface);
+    auto sc = old.try_as<muxm::SolidColorBrush>();
+    if (!sc) return;  // (already acrylic or something else: leave it)
+    auto c = sc.Color();
+    sp.savedBg = old;
+    sp.backdrop = true;
+    try {
+        if (!popup.ShouldConstrainToRootBounds()) {  // its own window: the system's acrylic behind it
+            popup.SystemBackdrop(muxm::DesktopAcrylicBackdrop());
+            SetSurfaceBrush(surface, muxm::SolidColorBrush(winrt::Windows::UI::Color{0x8C, c.R, c.G, c.B}));
+            return;
+        }
+    } catch (...) {
+    }
+    muxm::AcrylicBrush acrylic;  // inside the window: in-app acrylic
+    acrylic.TintColor(winrt::Windows::UI::Color{0xFF, c.R, c.G, c.B});
+    acrylic.TintOpacity(0.55);
+    acrylic.TintLuminosityOpacity(0.85);
+    acrylic.FallbackColor(c);
+    SetSurfaceBrush(surface, acrylic);
+}
+
+static std::vector<mux::XamlRoot> OurRoots() {
+    std::vector<mux::XamlRoot> roots;
+    for (auto name : {L"NavigationBarHost", L"WindowDragHeader"})
+        for (auto h : Nodes(name))
+            if (auto fe = Obj<mux::FrameworkElement>(h))
+                if (auto r = fe.XamlRoot(); r && std::find(roots.begin(), roots.end(), r) == roots.end()) roots.push_back(r);
+    return roots;
+}
+
+static void UpdatePopups() {
+    bool on = MacOn(L"macControls");
+    std::erase_if(t_popups, [](const StyledPopup& p) { return !p.popup.get(); });
+    if (!on) {
+        for (auto& p : t_popups) Unstyle(p);
+        t_popups.clear();
+        return;
+    }
+    for (auto& root : OurRoots()) {
+        winrt::Windows::Foundation::Collections::IVectorView<muxc::Primitives::Popup> pops{nullptr};
+        try {
+            pops = muxm::VisualTreeHelper::GetOpenPopupsForXamlRoot(root);
+        } catch (...) {
+            continue;
+        }
+        for (auto const& popup : pops) {
+            auto child = popup.Child().try_as<mux::FrameworkElement>();
+            if (!child || child.ActualWidth() < 40) continue;
+            bool seen = false;
+            for (auto& p : t_popups)
+                if (p.popup.get() == popup) seen = true;
+            if (seen) continue;
+            std::wstring text = TextOf(child);
+            bool isMenu = (bool)FindIn(child, [](const mux::DependencyObject& d) { return (bool)d.try_as<muxc::MenuFlyoutPresenter>(); });
+            bool preview = (bool)Named(child, L"ActionsRow") || (bool)Named(child, L"TitleText");  // (Dia's tab hover card)
+            std::wstring kind = Has(text, L"Search tabs") || Has(text, L"Open tabs") ? L"tab search"
+                              : Has(text, L"downloads")                              ? L"downloads"
+                              : preview                                              ? L"tab preview"
+                              : FindIn(child, [](const mux::DependencyObject& d) { return (bool)d.try_as<muxc::Slider>(); }) ? L"media"
+                              : isMenu ? L"menu" : L"popup: " + text.substr(0, 40);
+            if (!Reported(kind)) Report(kind, Tree(child, 350));
+            StyledPopup sp;
+            sp.popup = winrt::make_weak(popup);
+            auto surface = PopupSurface(child);
+            double r = isMenu ? 10 : kPopupRadius;
+            if (surface) {
+                sp.surface = winrt::make_weak(surface);
+                SetRadius(surface, r);
+                if (MacOn(L"macSmoothCorners")) Smooth(surface);
+                if (kind == L"downloads") BlurBehind(sp, popup, surface);
+            }
+            if (kind == L"tab search") FlattenTextBoxes(sp, child);
+            t_popups.push_back(std::move(sp));
+        }
+    }
+}
+
 // ---------------------------------------------------------------- tick
+
+// Runs one part; a failure in it is logged (once per part and error) and doesn't stop the others.
+template <class F>
+static void Stage(const char* name, F&& fn) {
+    static thread_local std::set<std::string> told;
+    try {
+        fn();
+    } catch (winrt::hresult_error const& e) {
+        char b[96];
+        snprintf(b, sizeof b, "%s 0x%08lx", name, (unsigned long)e.code());
+        if (told.insert(b).second) Log("mac: %s failed", b);
+    } catch (...) {
+        if (told.insert(name).second) Log("mac: %s failed", name);
+    }
+}
 
 void Mac_Tick() {
     static thread_local int tick = 0;
     tick++;
-    const char* stage = "lights";
-    try {
-        UpdateLights();  // every tick: follows window focus and the sidebar promptly
-        if (tick % 3 == 0) {
-            stage = "nav";
-            UpdateNavIcons();
-            stage = "chat";
-            UpdateChatIcon();
-            stage = "shadows";
-            UpdateShadows();
-        }
-        if (tick % 10 == 0) stage = "resources", UpdateResources();
-    } catch (winrt::hresult_error const& e) {
-        Log("mac tick error 0x%08lx (%s)", (unsigned long)e.code(), stage);
-    } catch (...) {
-        Log("mac tick error (%s)", stage);
+    Stage("window buttons", [] { UpdateLights(); });  // every tick: follows window focus and the sidebar promptly
+    if (tick % 2 == 0) Stage("popups", [] { UpdatePopups(); });
+    if (tick % 3 == 0) {
+        Stage("send buttons", [] {
+            bool controls = MacOn(L"macControls");
+            if (controls) UpdateSendButtons();
+            else if (!t_radii.empty() && t_popups.empty()) RestoreRadii();
+            if (!MacOn(L"macSmoothCorners") && !t_smoothed.empty()) {
+                for (auto& [id, x] : t_smoothed) Unsmooth(x);
+                t_smoothed.clear();
+                t_smoothSeen.clear();
+            }
+            std::erase_if(t_smoothed, [](const auto& kv) { return !kv.second.el.get(); });
+            std::erase_if(t_radii, [](const Radius& x) { return !x.el.get(); });
+        });
+        Stage("report", [] {
+            if (Reported(L"chat button")) return;
+            for (auto h : Nodes(L"ChatButtonHost"))
+                if (auto host = Obj<mux::FrameworkElement>(h); host && host.ActualWidth() > 0) {
+                    Report(L"chat button", Tree(host, 120));
+                    break;
+                }
+        });
+        Stage("chevrons", [] { UpdateNavIcons(); });
+        Stage("chat icon", [] { UpdateChatIcon(); });
+        Stage("shadows", [] { UpdateShadows(); });
+        Stage("smooth corners", [] {
+            if (MacOn(L"macSmoothCorners")) UpdateSmoothAll();
+        });
     }
+    if (tick % 10 == 0) Stage("controls", [] { UpdateResources(); });
 }
