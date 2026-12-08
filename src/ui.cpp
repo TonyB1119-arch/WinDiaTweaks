@@ -1305,6 +1305,227 @@ static mux::FrameworkElement AccentRow() {
     return row;
 }
 
+// ---- Theme: Light / Auto / Dark, up to three theme colors (Dia-for-Mac style palette, or any color),
+// how strong they are, and a grain that keeps Dia's soft gradients free of banding.
+static void RebuildShownPages();
+
+static mux::FrameworkElement RowShell(const wchar_t* title, const wchar_t* desc, const wchar_t* icon) {
+    TweakInfo info;
+    info.title = title;
+    info.desc = desc;
+    info.icon = icon;
+    auto row = Row(info).as<muxc::Grid>();
+    t_toggles.pop_back();  // (Row() made a switch; this row gets its own control)
+    row.Children().RemoveAtEnd();
+    return row;
+}
+
+static void PutRight(const mux::FrameworkElement& row, const mux::FrameworkElement& control) {
+    control.VerticalAlignment(mux::VerticalAlignment::Center);
+    muxc::Grid::SetColumn(control, 2);
+    row.as<muxc::Grid>().Children().Append(control);
+}
+
+static mux::FrameworkElement ModeRow() {
+    auto row = RowShell(L"Appearance", L"Light, dark, or whatever Dia picks (Auto).", L"E793");
+    muxc::StackPanel p;
+    p.Orientation(muxc::Orientation::Horizontal);
+    p.Spacing(4);
+    std::wstring cur = Engine_TweakValue(L"macThemeMode");
+    if (cur.empty()) cur = L"auto";
+    auto accent = Resource(L"AccentButtonStyle").try_as<mux::Style>();
+    for (auto [key, label] : {std::pair{L"light", L"Light"}, std::pair{L"auto", L"Auto"}, std::pair{L"dark", L"Dark"}}) {
+        muxc::Button b;
+        b.Content(box_value(label));
+        b.MinWidth(64);
+        if (cur == key && accent) b.Style(accent);
+        std::wstring k = key;
+        b.Click([k](auto&&, auto&&) {
+            std::wstring v = k;
+            Engine_SetTweak(L"macThemeMode", true, &v);
+            RebuildShownPages();
+        });
+        p.Children().Append(b);
+    }
+    PutRight(row, p);
+    return row;
+}
+
+static std::vector<std::wstring> ThemeColorList() {
+    std::vector<std::wstring> out;
+    std::wstring v = Engine_TweakValue(L"macThemeColors");
+    for (size_t i = 0; i < v.size();) {
+        size_t j = v.find(L',', i);
+        auto part = v.substr(i, j == std::wstring::npos ? std::wstring::npos : j - i);
+        if (part.size() == 6) out.push_back(part);
+        if (j == std::wstring::npos) break;
+        i = j + 1;
+    }
+    return out;
+}
+
+static void SaveThemeColors(const std::vector<std::wstring>& list) {
+    std::wstring v;
+    for (auto& c : list) v += (v.empty() ? L"" : L",") + c;
+    Engine_SetTweak(L"macThemeColors", true, &v);
+    RebuildShownPages();
+}
+
+static winrt::Windows::UI::Color HexColor(const std::wstring& hex) {
+    uint32_t c = (uint32_t)wcstoul(hex.c_str(), nullptr, 16);
+    return {0xFF, (uint8_t)(c >> 16), (uint8_t)(c >> 8), (uint8_t)c};
+}
+
+static std::wstring HexOf(winrt::Windows::UI::Color c) {
+    wchar_t b[8];
+    swprintf(b, 8, L"%02x%02x%02x", c.R, c.G, c.B);
+    return b;
+}
+
+static void AddThemeColor(const std::wstring& hex) {
+    auto list = ThemeColorList();
+    if (list.size() >= 3) list.erase(list.begin());  // (three at most: the oldest makes room)
+    list.push_back(hex);
+    SaveThemeColors(list);
+}
+
+static mux::FrameworkElement Dot(winrt::Windows::UI::Color c, double size) {
+    muxsh::Ellipse e;
+    e.Width(size);
+    e.Height(size);
+    e.Fill(muxm::SolidColorBrush(c));
+    return e;
+}
+
+static mux::FrameworkElement ThemeColorsRow() {
+    auto row = RowShell(L"Theme colors", L"Up to three colors laid over Dia's background, like Dia for Mac's theme picker.", L"E790");
+    auto list = ThemeColorList();
+    muxc::StackPanel col;
+    col.Spacing(8);
+    col.HorizontalAlignment(mux::HorizontalAlignment::Right);
+    // The preview: the gradient the colors make (or "Dia's own" when there are none).
+    muxc::Border preview;
+    preview.Width(236);
+    preview.Height(30);
+    preview.CornerRadius({10, 10, 10, 10});
+    if (list.empty()) {
+        preview.Background(muxm::SolidColorBrush(winrt::Windows::UI::Color{0x14, 0x80, 0x80, 0x80}));
+        muxc::TextBlock t;
+        t.Text(L"Dia's own colors - click a color to add it");
+        t.FontSize(12);
+        t.Opacity(0.7);
+        t.HorizontalAlignment(mux::HorizontalAlignment::Center);
+        t.VerticalAlignment(mux::VerticalAlignment::Center);
+        preview.Child(t);
+    } else {
+        muxm::LinearGradientBrush g;
+        g.StartPoint({0, 0.5});
+        g.EndPoint({1, 0.5});
+        for (size_t i = 0; i < list.size(); i++) {
+            muxm::GradientStop st;
+            st.Color(HexColor(list[i]));
+            st.Offset(list.size() == 1 ? 0.0 : (double)i / (list.size() - 1));
+            g.GradientStops().Append(st);
+        }
+        preview.Background(g);
+    }
+    col.Children().Append(preview);
+    // The palette, plus a custom color and a way to take the last one off.
+    muxc::StackPanel pal;
+    pal.Orientation(muxc::Orientation::Horizontal);
+    pal.Spacing(5);
+    const wchar_t* palette[] = {L"ff6b6b", L"ff9f43", L"feca57", L"1dd1a1", L"48dbfb", L"54a0ff", L"7b61ff", L"ff9ff3", L"c8d6e5"};
+    for (auto hex : palette) {
+        muxc::Grid g;
+        g.Width(22);
+        g.Height(22);
+        g.Background(muxm::SolidColorBrush(winrt::Windows::UI::Color{0, 0, 0, 0}));
+        g.Children().Append(Dot(HexColor(hex), 18));
+        muxc::ToolTipService::SetToolTip(g, box_value(L"Add this color"));
+        std::wstring h = hex;
+        g.Tapped([h](auto&&, auto&&) { AddThemeColor(h); });
+        pal.Children().Append(g);
+    }
+    // Any color: Windows' color picker in a flyout.
+    muxc::Button custom;
+    custom.Content(box_value(L"+"));
+    custom.Padding({8, 0, 8, 2});
+    custom.MinWidth(0);
+    muxc::ToolTipService::SetToolTip(custom, box_value(L"Pick any color"));
+    muxc::Flyout fly;
+    muxc::StackPanel fp;
+    fp.Spacing(8);
+    muxc::ColorPicker picker;
+    picker.IsAlphaEnabled(false);
+    picker.IsMoreButtonVisible(false);
+    picker.Color(list.empty() ? HexColor(L"7b61ff") : HexColor(list.back()));
+    muxc::Button add;
+    add.Content(box_value(L"Add color"));
+    add.HorizontalAlignment(mux::HorizontalAlignment::Right);
+    if (auto accent = Resource(L"AccentButtonStyle").try_as<mux::Style>()) add.Style(accent);
+    winrt::weak_ref<muxc::ColorPicker> wp = picker;
+    winrt::weak_ref<muxc::Flyout> wf_ = fly;
+    add.Click([wp, wf_](auto&&, auto&&) {
+        auto p = wp.get();
+        if (auto f = wf_.get()) f.Hide();
+        if (p) AddThemeColor(HexOf(p.Color()));
+    });
+    fp.Children().Append(picker);
+    fp.Children().Append(add);
+    fly.Content(fp);
+    custom.Flyout(fly);
+    pal.Children().Append(custom);
+    muxc::Button minus;
+    minus.Content(box_value(L"−"));
+    minus.Padding({8, 0, 8, 2});
+    minus.MinWidth(0);
+    minus.IsEnabled(!list.empty());
+    muxc::ToolTipService::SetToolTip(minus, box_value(L"Remove the last color (none: Dia's own)"));
+    minus.Click([](auto&&, auto&&) {
+        auto l = ThemeColorList();
+        if (!l.empty()) l.pop_back();
+        SaveThemeColors(l);
+    });
+    pal.Children().Append(minus);
+    col.Children().Append(pal);
+    PutRight(row, col);
+    return row;
+}
+
+// A 0-100 slider for a value tweak; the file is written at most every quarter second while dragging.
+static mux::FrameworkElement SliderRow(const wchar_t* key, const wchar_t* title, const wchar_t* desc, int def) {
+    auto row = RowShell(title, desc, L"E790");
+    muxc::Slider sl;
+    sl.Minimum(0);
+    sl.Maximum(100);
+    sl.Width(200);
+    std::wstring v = Engine_TweakValue(key);
+    sl.Value(v.empty() ? def : (std::max)(0, (std::min)(100, _wtoi(v.c_str()))));
+    std::wstring k = key;
+    auto last = std::make_shared<ULONGLONG>(0);
+    auto write = [k](double value) {
+        std::wstring s = std::to_wstring((int)std::lround(value));
+        if (Engine_TweakValue(k.c_str()) != s) Engine_SetTweak(k, true, &s);
+    };
+    sl.ValueChanged([write, last](auto&&, muxc::Primitives::RangeBaseValueChangedEventArgs const& e) {
+        ULONGLONG now = GetTickCount64();
+        if (now - *last < 250) return;
+        *last = now;
+        write(e.NewValue());
+    });
+    // Let go: the final value always lands.
+    sl.AddHandler(mux::UIElement::PointerCaptureLostEvent(),
+                  box_value(mux::Input::PointerEventHandler([write](wf::IInspectable const& sender, auto&&) {
+                      if (auto s = sender.try_as<muxc::Slider>()) write(s.Value());
+                  })),
+                  true);
+    sl.KeyUp([write](wf::IInspectable const& sender, auto&&) {
+        if (auto s = sender.try_as<muxc::Slider>()) write(s.Value());
+    });
+    PutRight(row, sl);
+    return row;
+}
+
 static mux::FrameworkElement BuildMacPage(NavHook& hook) {
     EnsureCardLook();
     t_toggles.clear();
@@ -1343,9 +1564,12 @@ static mux::FrameworkElement BuildMacPage(NavHook& hook) {
         return out;
     };
     stack.Children().Append(Section(L"macOS Look", rows({L"macLook"})));
-    stack.Children().Append(Section(L"Theme", {AccentRow()}));
+    stack.Children().Append(Section(
+        L"Theme", {ModeRow(), ThemeColorsRow(),
+                   SliderRow(L"macThemeIntensity", L"Intensity", L"How strongly the theme colors show.", 60),
+                   SliderRow(L"macGrain", L"Grain", L"A fine grain over Dia's gradients: stops color banding. 0 is off.", 30), AccentRow()}));
     stack.Children().Append(Section(L"Window", rows({L"macTrafficLights", L"macLightsInactive"})));
-    stack.Children().Append(Section(L"Toolbar", rows({L"macNavIcons", L"macChatIcon"})));
+    stack.Children().Append(Section(L"Toolbar", rows({L"macNavIcons", L"macChatIcon", L"macDownloadsInSidebar"})));
     stack.Children().Append(Section(L"Look and feel", rows({L"macShadows", L"macControls", L"macSmoothCorners"})));
     stack.Children().Append(Section(
         L"About",

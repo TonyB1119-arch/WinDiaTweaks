@@ -16,6 +16,7 @@
 
 #include <unknwn.h>
 #include <d2d1.h>
+#include <robuffer.h>
 #include <windows.graphics.interop.h>
 #undef GetCurrentTime
 #include <winrt/Windows.Foundation.h>
@@ -36,8 +37,13 @@
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Microsoft.UI.Xaml.Shapes.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
+#include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
+#include <winrt/Windows.Storage.Streams.h>
+#include <winrt/Windows.UI.Text.h>
 
 #include <algorithm>
+#include <chrono>
 #include <atomic>
 #include <fstream>
 #include <set>
@@ -74,12 +80,21 @@ static T Obj(InstanceHandle h) {
     return i.try_as<T>();
 }
 
+// Dia's named elements, collected in one pass over its tree and kept until the tree changes (while a
+// window is dragged or nothing happens, no pass at all: the tick costs next to nothing).
 static std::vector<InstanceHandle> Nodes(const std::wstring& name) {
-    std::vector<InstanceHandle> out;
-    Engine_ForEachNode([&](const NodeRef& r) {
-        if (r.name == name) out.push_back(r.handle);
-    });
-    return out;
+    static thread_local unsigned long long rev = ~0ull;
+    static thread_local std::unordered_map<std::wstring, std::vector<InstanceHandle>> byName;
+    auto now = Engine_TreeRevision();
+    if (now != rev) {
+        rev = now;
+        byName.clear();
+        Engine_ForEachNode([&](const NodeRef& r) {
+            if (!r.name.empty()) byName[r.name].push_back(r.handle);
+        });
+    }
+    auto it = byName.find(name);
+    return it == byName.end() ? std::vector<InstanceHandle>{} : it->second;
 }
 
 static mux::DependencyObject FindIn(const mux::DependencyObject& root, const std::function<bool(const mux::DependencyObject&)>& want,
@@ -171,7 +186,7 @@ bool Mac_SliderAccent(uint32_t& argb) {
 
 // ---------------------------------------------------------------- Mac window buttons
 
-static const double kLight = 12, kLightGap = 8, kLightsW = 3 * kLight + 2 * kLightGap;  // 52
+static const double kLight = 14, kLightGap = 8, kLightsW = 3 * kLight + 2 * kLightGap;  // 58
 static const double kAfterLights = 12;  // between the green button and Dia's logo
 
 struct LightColors {
@@ -184,7 +199,7 @@ static const LightColors kZoom{0xFF28C840, 0xFF12AC28, 0xFF006500};
 struct Light {
     winrt::weak_ref<muxc::Button> button;
     winrt::weak_ref<muxc::Border> dot;  // a 12 px round border (the same kind of element Dia draws its own buttons with)
-    winrt::weak_ref<muxsh::Path> glyph;
+    winrt::weak_ref<muxc::FontIcon> glyph;  // ×, − or + (shown while the pointer is over the buttons)
     LightColors colors;
 };
 
@@ -195,21 +210,12 @@ struct Lights {
     winrt::weak_ref<muxc::StackPanel> panel;
     winrt::Windows::Foundation::Numerics::float3 logoTranslation{};  // Dia's own, put back when off
     bool hover = false, inactive = false, dark = false;
+    int hovered = -1;  // which button the pointer is on (it grows a little)
     bool confirmed = false;  // seen on screen, inside the window: only then do Windows' buttons hide
     int age = 0;             // ticks since added (the report is written once they've settled)
     Light l[3];
 };
 static thread_local std::vector<Lights> t_lights;
-
-// Lines for close (×) and minimize (−), and macOS's two full-screen triangles for zoom; drawn 12×12.
-static const wchar_t* kGlyphXaml[3] = {
-    L"<Path xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Width='12' Height='12' "
-    L"StrokeThickness='1.2' StrokeStartLineCap='Round' StrokeEndLineCap='Round' Data='M3.8,3.8 L8.2,8.2 M8.2,3.8 L3.8,8.2'/>",
-    L"<Path xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Width='12' Height='12' "
-    L"StrokeThickness='1.3' StrokeStartLineCap='Round' StrokeEndLineCap='Round' Data='M3.2,6 L8.8,6'/>",
-    L"<Path xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Width='12' Height='12' "
-    L"Data='M3.6,3.6 L7.4,3.6 L3.6,7.4 Z M8.4,8.4 L4.6,8.4 L8.4,4.6 Z'/>",
-};
 
 // A button that draws only its content: no Windows hover square, no focus rectangle.
 static muxc::ControlTemplate BareTemplate() {
@@ -228,42 +234,115 @@ static void WindowCommand(const mux::FrameworkElement& from, int which) {
     PostMessageW(top, WM_SYSCOMMAND, cmd, 0);
 }
 
-static void PaintLights(Lights& s) try {  // (also runs from pointer events: nothing may escape)
+static uint32_t Dim(uint32_t c, int pct) {
+    uint32_t r = ((c >> 16) & 0xFF) * pct / 100, g = ((c >> 8) & 0xFF) * pct / 100, b = (c & 0xFF) * pct / 100;
+    return (c & 0xFF000000) | (r << 16) | (g << 8) | b;
+}
+
+// Grows or shrinks a button around its middle (hover: a touch bigger, pressed: pushed in), animated.
+static void ScaleLight(const mux::UIElement& el, float to, int ms) {
+    try {
+        auto v = winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(el);
+        v.CenterPoint({(float)kLight / 2, (float)kLight / 2, 0});
+        auto c = v.Compositor();
+        auto a = c.CreateVector3KeyFrameAnimation();
+        a.InsertKeyFrame(1.0f, {to, to, 1.0f}, c.CreateCubicBezierEasingFunction({0.25f, 0.1f}, {0.25f, 1.0f}));
+        a.Duration(std::chrono::milliseconds(ms));
+        v.StartAnimation(L"Scale", a);
+    } catch (...) {
+    }
+}
+
+static const float kHoverScale = 1.12f, kPressScale = 0.86f;
+
+static uint32_t Mix(uint32_t a, uint32_t b, int pctB) {
+    auto ch = [&](int sh) { return ((((a >> sh) & 0xFF) * (100 - pctB) + ((b >> sh) & 0xFF) * pctB) / 100) & 0xFF; };
+    return (a & 0xFF000000) | (ch(16) << 16) | (ch(8) << 8) | ch(0);
+}
+
+// The old macOS "gel" look: deeper color at the rim, light pooling in the lower middle.
+static muxm::Brush Glossy(uint32_t base) {
+    try {
+        muxm::RadialGradientBrush g;
+        g.Center({0.5, 0.78});
+        g.GradientOrigin({0.5, 0.85});
+        g.RadiusX(0.7);
+        g.RadiusY(0.75);
+        muxm::GradientStop inner, mid, outer;
+        inner.Color(Argb(Mix(base, 0xFFFFFFFF, 38)));
+        inner.Offset(0.0);
+        mid.Color(Argb(base));
+        mid.Offset(0.6);
+        outer.Color(Argb(Dim(base, 78)));
+        outer.Offset(1.0);
+        g.GradientStops().Append(inner);
+        g.GradientStops().Append(mid);
+        g.GradientStops().Append(outer);
+        return g;
+    } catch (...) {
+        return Solid(base);
+    }
+}
+
+// The shine across the top of each button: white fading to nothing.
+static muxm::Brush Shine() {
+    muxm::LinearGradientBrush g;
+    g.StartPoint({0.5, 0});
+    g.EndPoint({0.5, 1});
+    muxm::GradientStop a, b;
+    a.Color(Color{0xC0, 0xFF, 0xFF, 0xFF});
+    a.Offset(0);
+    b.Color(Color{0x00, 0xFF, 0xFF, 0xFF});
+    b.Offset(1);
+    g.GradientStops().Append(a);
+    g.GradientStops().Append(b);
+    return g;
+}
+
+// Colors and glyphs for one set of buttons. Each step on its own: one failing can't stop the rest.
+static void PaintLights(Lights& s) {
     bool gray = s.inactive && !s.hover && Engine_TweakValue(L"macLightsInactive") != L"color";
-    for (auto& l : s.l) {
+    for (int i = 0; i < 3; i++) {
+        auto& l = s.l[i];
         auto dot = l.dot.get();
-        auto glyph = l.glyph.get();
         auto b = l.button.get();
-        if (!dot || !glyph || !b) continue;
-        bool pressed = b.IsPressed();
+        if (!dot || !b) continue;
+        bool pressed = false;
+        try {
+            pressed = b.IsPressed();
+        } catch (...) {
+        }
         uint32_t fill = gray ? (s.dark ? 0xFF4E4E50 : 0xFFDDDDDD) : l.colors.fill;
         uint32_t stroke = gray ? (s.dark ? 0xFF3E3E40 : 0xFFCFCFCF) : l.colors.stroke;
-        if (pressed && !gray) {  // a little darker while held, as on macOS
-            auto dim = [](uint32_t c) {
-                uint32_t r = ((c >> 16) & 0xFF) * 82 / 100, g = ((c >> 8) & 0xFF) * 82 / 100, bl = (c & 0xFF) * 82 / 100;
-                return 0xFF000000 | (r << 16) | (g << 8) | bl;
-            };
-            fill = dim(fill);
+        if (pressed && !gray) fill = Dim(fill, 80), stroke = Dim(stroke, 80);  // darker while held, as on macOS
+        try {
+            dot.Background(Glossy(fill));
+            dot.BorderBrush(Solid(stroke));
+        } catch (winrt::hresult_error const& e) {
+            static thread_local bool told = false;
+            if (!told) told = true, Log("mac: window buttons couldn't be colored (0x%08lx)", (unsigned long)e.code());
         }
-        dot.Background(Solid(fill));
-        dot.BorderBrush(Solid(stroke));
-        auto gb = Solid(l.colors.glyph);
-        bool solid = &l == &s.l[2];  // (zoom's triangles are filled; the other two are lines)
-        muxm::Brush none{nullptr};
-        glyph.Stroke(solid ? none : muxm::Brush(gb));
-        glyph.Fill(solid ? muxm::Brush(gb) : none);
-        glyph.Opacity(s.hover ? 1.0 : 0.0);
+        if (auto g = l.glyph.get()) {
+            try {
+                g.Foreground(Solid(pressed ? Dim(l.colors.glyph, 70) : l.colors.glyph));
+                g.Opacity(s.hover ? 1.0 : 0.0);
+            } catch (...) {
+            }
+        }
     }
-} catch (winrt::hresult_error const& e) {
-    static thread_local bool told = false;
-    if (!told) told = true, Log("mac: window buttons couldn't be colored (0x%08lx)", (unsigned long)e.code());
-} catch (...) {
-    static thread_local bool told = false;
-    if (!told) told = true, Log("mac: window buttons couldn't be colored");
 }
 
 static void RepaintAll() {
     for (auto& s : t_lights) PaintLights(s);
+}
+
+static Lights* LightsOf(const wf::IInspectable& panelOrChild) {
+    auto fe = panelOrChild.try_as<mux::FrameworkElement>();
+    for (mux::DependencyObject d = fe; d; d = muxm::VisualTreeHelper::GetParent(d))
+        if (auto sp = d.try_as<muxc::StackPanel>())
+            for (auto& s : t_lights)
+                if (s.panel.get() == sp) return &s;
+    return nullptr;
 }
 
 static muxc::StackPanel MakeLights(Lights& s) {
@@ -276,6 +355,9 @@ static muxc::StackPanel MakeLights(Lights& s) {
     p.Background(muxm::SolidColorBrush(Color{0, 0, 0, 0}));  // hover over the gaps counts too
     const LightColors* colors[3] = {&kClose, &kMin, &kZoom};
     const wchar_t* names[3] = {L"Close", L"Minimize", L"Maximize"};
+    // Segoe Fluent's ChromeClose (×), ChromeMinimize (−) and Add (+), small and dark, as on macOS.
+    const wchar_t* glyphs[3] = {L"\xE8BB", L"\xE921", L"\xE710"};
+    const double sizes[3] = {7.5, 8.5, 8.5};
     auto tmpl = BareTemplate();
     for (int i = 0; i < 3; i++) {
         muxc::Button b;
@@ -297,33 +379,74 @@ static muxc::StackPanel MakeLights(Lights& s) {
         dot.Height(kLight);
         dot.CornerRadius({kLight / 2, kLight / 2, kLight / 2, kLight / 2});
         dot.BorderThickness({0.5, 0.5, 0.5, 0.5});
-        dot.Background(Solid(colors[i]->fill));  // (colored from the start; PaintLights keeps it right)
+        dot.Background(Glossy(colors[i]->fill));  // (colored from the start; PaintLights keeps it right)
         dot.BorderBrush(Solid(colors[i]->stroke));
         g.Children().Append(dot);
-        auto glyph = LoadXaml(kGlyphXaml[i]).try_as<muxsh::Path>();
-        if (!glyph) glyph = muxsh::Path();
+        muxc::Border shine;  // the glassy highlight in the top half
+        shine.Width(kLight * 0.62);
+        shine.Height(kLight * 0.42);
+        shine.CornerRadius({kLight * 0.31, kLight * 0.31, kLight * 0.21, kLight * 0.21});
+        shine.HorizontalAlignment(mux::HorizontalAlignment::Center);
+        shine.VerticalAlignment(mux::VerticalAlignment::Top);
+        shine.Margin({0, kLight * 0.08, 0, 0});
+        shine.Background(Shine());
+        shine.IsHitTestVisible(false);
+        g.Children().Append(shine);
+        muxc::FontIcon glyph;
+        glyph.FontFamily(muxm::FontFamily(L"Segoe Fluent Icons, Segoe MDL2 Assets"));
+        glyph.Glyph(glyphs[i]);
+        glyph.FontSize(sizes[i]);
+        glyph.FontWeight(winrt::Windows::UI::Text::FontWeight{700});
+        glyph.HorizontalAlignment(mux::HorizontalAlignment::Center);
+        glyph.VerticalAlignment(mux::VerticalAlignment::Center);
+        glyph.Foreground(Solid(colors[i]->glyph));
+        glyph.Opacity(0);
         glyph.IsHitTestVisible(false);
         g.Children().Append(glyph);
         b.Content(g);
         b.Click([i](wf::IInspectable const& sender, auto&&) {
             if (auto fe = sender.try_as<mux::FrameworkElement>()) WindowCommand(fe, i);
         });
+        // Pressed: pushed in and darker; let go: back to hover size.
         b.RegisterPropertyChangedCallback(muxc::Primitives::ButtonBase::IsPressedProperty(),
-                                          [](mux::DependencyObject const&, mux::DependencyProperty const&) { RepaintAll(); });
+                                          [i](mux::DependencyObject const& d, mux::DependencyProperty const&) {
+                                              auto btn = d.try_as<muxc::Button>();
+                                              if (!btn) return;
+                                              Lights* ls = LightsOf(btn);
+                                              bool down = btn.IsPressed();
+                                              ScaleLight(btn, down ? kPressScale : (ls && ls->hovered == i ? kHoverScale : 1.0f), down ? 80 : 160);
+                                              RepaintAll();
+                                          });
+        // Hover: this one grows a touch. (Buttons mark pointer events handled: listen to handled ones too.)
+        b.AddHandler(mux::UIElement::PointerEnteredEvent(),
+                     winrt::box_value(mux::Input::PointerEventHandler([i](wf::IInspectable const& sender, auto&&) {
+                         if (Lights* ls = LightsOf(sender)) ls->hovered = i;
+                         if (auto e = sender.try_as<mux::UIElement>()) ScaleLight(e, kHoverScale, 140);
+                     })),
+                     true);
+        b.AddHandler(mux::UIElement::PointerExitedEvent(),
+                     winrt::box_value(mux::Input::PointerEventHandler([i](wf::IInspectable const& sender, auto&&) {
+                         if (Lights* ls = LightsOf(sender); ls && ls->hovered == i) ls->hovered = -1;
+                         if (auto e = sender.try_as<mux::UIElement>()) ScaleLight(e, 1.0f, 180);
+                     })),
+                     true);
         p.Children().Append(b);
         s.l[i].button = winrt::make_weak(b);
         s.l[i].dot = winrt::make_weak(dot);
         s.l[i].glyph = winrt::make_weak(glyph);
         s.l[i].colors = *colors[i];
     }
-    p.PointerEntered([](wf::IInspectable const& sender, auto&&) {
-        for (auto& s : t_lights)
-            if (s.panel.get() == sender.try_as<muxc::StackPanel>()) s.hover = true, PaintLights(s);
-    });
-    p.PointerExited([](wf::IInspectable const& sender, auto&&) {
-        for (auto& s : t_lights)
-            if (s.panel.get() == sender.try_as<muxc::StackPanel>()) s.hover = false, PaintLights(s);
-    });
+    // Over any of the three: all show their glyph (macOS shows them together).
+    p.AddHandler(mux::UIElement::PointerEnteredEvent(),
+                 winrt::box_value(mux::Input::PointerEventHandler([](wf::IInspectable const& sender, auto&&) {
+                     if (Lights* ls = LightsOf(sender)) ls->hover = true, PaintLights(*ls);
+                 })),
+                 true);
+    p.AddHandler(mux::UIElement::PointerExitedEvent(),
+                 winrt::box_value(mux::Input::PointerEventHandler([](wf::IInspectable const& sender, auto&&) {
+                     if (Lights* ls = LightsOf(sender)) ls->hover = false, PaintLights(*ls);
+                 })),
+                 true);
     // A press on the buttons' row must not reach Dia's sidebar handler (which drags the window).
     p.PointerPressed([](auto&&, mux::Input::PointerRoutedEventArgs const& e) { e.Handled(true); });
     return p;
@@ -916,6 +1039,8 @@ static mux::ResourceDictionary BuildResources(uint32_t accent) {
                        L"MenuFlyoutSubItemForegroundPointerOver", L"MenuFlyoutItemKeyboardAcceleratorTextForegroundPointerOver"})
             put(*r, k, brush(0xFFFFFFFF));
         put(*r, L"MenuFlyoutSubItemBackgroundPointerOver", brush(a));
+        put(*r, L"MenuFlyoutItemKeyboardAcceleratorTextForeground", brush(isDark ? 0x8CFFFFFF : 0x80000000));
+        put(*r, L"MenuFlyoutSeparatorBackground", brush(isDark ? 0x24FFFFFF : 0x1A000000));
         // Text boxes: no gradient underline; a soft accent ring when focused.
         uint32_t field = isDark ? 0x1FFFFFFF : 0x1F000000;
         for (auto k : {L"TextControlElevationBorderBrush", L"TextControlBorderBrush", L"TextControlBorderBrushPointerOver"})
@@ -933,6 +1058,12 @@ static mux::ResourceDictionary BuildResources(uint32_t accent) {
     put(d, L"ControlCornerRadius", box_value(mux::CornerRadius{6, 6, 6, 6}));
     put(d, L"OverlayCornerRadius", box_value(mux::CornerRadius{14, 14, 14, 14}));
     put(d, L"SliderTrackThemeHeight", box_value(4.0));
+    // Menus the Mac way: shorter rows, a little inset, separators that stop short of the edges.
+    put(d, L"MenuFlyoutItemThemePadding", box_value(mux::Thickness{10, 4, 10, 5}));
+    put(d, L"MenuFlyoutItemThemePaddingNarrow", box_value(mux::Thickness{10, 3, 10, 4}));
+    put(d, L"MenuFlyoutPresenterThemePadding", box_value(mux::Thickness{0, 5, 0, 5}));
+    put(d, L"MenuFlyoutSeparatorThemePadding", box_value(mux::Thickness{10, 4, 10, 4}));
+    put(d, L"MenuFlyoutSeparatorHeight", box_value(1.0));
     // The knob: a white pill (a long squircle), like macOS's media sliders, with no inner dot.
     put(d, L"SliderHorizontalThumbWidth", box_value(24.0));
     put(d, L"SliderHorizontalThumbHeight", box_value(17.0));
@@ -1420,6 +1551,7 @@ struct StyledPopup {
     std::vector<std::pair<winrt::weak_ref<muxc::Border>, int64_t>> watched;  // (text box borders kept flat)
     comp::Visual windowRoot{nullptr};  // a windowed popup's top visual, clipped to the smooth corners
     float cutX = -1, cutY = -1, cutW = -1, cutH = -1;
+    std::wstring kind;
     bool visited = false;  // open in this pass (a closed popup's window may be new when it opens again)
 };
 static thread_local std::vector<StyledPopup> t_popups;
@@ -1546,7 +1678,7 @@ static void BlurBehind(StyledPopup& sp, const muxc::Primitives::Popup& popup, co
     try {
         if (!popup.ShouldConstrainToRootBounds()) {  // its own window: the system's acrylic behind it
             popup.SystemBackdrop(muxm::DesktopAcrylicBackdrop());
-            SetSurfaceBrush(surface, muxm::SolidColorBrush(winrt::Windows::UI::Color{0x8C, c.R, c.G, c.B}));
+            SetSurfaceBrush(surface, muxm::SolidColorBrush(winrt::Windows::UI::Color{0xA8, c.R, c.G, c.B}));
             return;
         }
     } catch (...) {
@@ -1612,6 +1744,408 @@ static void CutWindowCorners(StyledPopup& sp, const mux::FrameworkElement& child
     sp.cutX = x, sp.cutY = y, sp.cutW = w, sp.cutH = h;
 }
 
+// Tab previews the Mac way: the title in semibold, the address quieter and smaller, and the buttons as
+// soft filled rounded squares instead of bare icons.
+static void MacPreview(const mux::FrameworkElement& child) {
+    bool dark = child.ActualTheme() == mux::ElementTheme::Dark;
+    if (auto rows = Named(child, L"ContentRows")) {
+        int n = 0;
+        FindIn(rows, [&](const mux::DependencyObject& d) {
+            auto tb = d.try_as<muxc::TextBlock>();
+            if (!tb || tb.Text().empty()) return false;
+            if (n == 0) tb.FontWeight(winrt::Windows::UI::Text::FontWeight{600});
+            else if (n == 1) tb.Opacity(0.6), tb.FontSize((std::max)(11.0, tb.FontSize() - 1));
+            return ++n >= 2;
+        });
+    }
+    if (auto row = Named(child, L"ActionsRow"))
+        FindIn(row, [&](const mux::DependencyObject& d) {
+            if (auto b = d.try_as<muxc::Button>()) {
+                SetRadius(b, 8);
+                b.Background(Solid(dark ? 0x17FFFFFF : 0x0F000000));
+            }
+            return false;
+        });
+}
+
+// ---------------------------------------------------------------- downloads in the sidebar
+// A downloads button in the sidebar header, just left of the tab search button. It opens Dia's own
+// downloads list under it; Dia's toolbar button is hidden meanwhile.
+
+struct SidebarDownloads {
+    winrt::weak_ref<muxc::Grid> header;
+    winrt::weak_ref<muxc::Button> button;
+};
+static thread_local std::vector<SidebarDownloads> t_sbDownloads;
+struct HiddenEl {
+    winrt::weak_ref<mux::FrameworkElement> el;
+    wf::IInspectable saved{nullptr};
+};
+static thread_local std::vector<HiddenEl> t_hiddenDownloads;
+
+static muxc::Button DiaDownloadsButton(const mux::XamlRoot& root) {
+    muxc::Button any{nullptr};
+    for (auto h : Nodes(L"DownloadsHost")) {
+        auto host = Obj<mux::FrameworkElement>(h);
+        if (!host || !host.IsLoaded()) continue;
+        auto b = FindIn(host, [](const mux::DependencyObject& d) { return (bool)d.try_as<muxc::Button>(); }).try_as<muxc::Button>();
+        if (!b) continue;
+        if (root && host.XamlRoot() == root) return b;
+        if (!any) any = b;
+    }
+    return any;
+}
+
+static void OpenDownloads(const muxc::Button& from) {
+    auto dia = DiaDownloadsButton(from.XamlRoot());
+    if (!dia) return;
+    if (auto f = dia.Flyout()) {
+        muxc::Primitives::FlyoutShowOptions opts;
+        opts.Placement(muxc::Primitives::FlyoutPlacementMode::BottomEdgeAlignedLeft);
+        f.ShowAt(from, opts);
+    } else {
+        winrt::Microsoft::UI::Xaml::Automation::Peers::ButtonAutomationPeer(dia).Invoke();  // (Dia opens it itself)
+    }
+}
+
+static void UpdateSidebarDownloads() {
+    bool on = MacOn(L"macDownloadsInSidebar");
+    if (!on) {
+        for (auto& x : t_sbDownloads)
+            if (auto b = x.button.get()) RemoveFromParent(b);
+        t_sbDownloads.clear();
+        for (auto& x : t_hiddenDownloads)
+            if (auto e = x.el.get()) PutBack(e, mux::UIElement::VisibilityProperty(), x.saved);
+        t_hiddenDownloads.clear();
+        return;
+    }
+    std::erase_if(t_sbDownloads, [](const SidebarDownloads& x) { return !x.header.get() || !x.button.get(); });
+    for (auto h : Nodes(L"WindowDragHeader")) {
+        auto header = Obj<muxc::Grid>(h);
+        if (!header || !header.XamlRoot()) continue;
+        bool have = false;
+        for (auto& x : t_sbDownloads)
+            if (x.header.get() == header) have = true;
+        if (have) continue;
+        auto overflow = Named(header, L"OverflowButton").try_as<muxc::Button>();
+        muxc::Button b;
+        b.Name(L"diatweaksMacDownloads");
+        if (overflow && overflow.Style()) b.Style(overflow.Style());  // (looks just like Dia's tab search button)
+        b.Width(overflow && overflow.ActualWidth() > 0 ? overflow.ActualWidth() : 32);
+        b.Height(overflow && overflow.ActualHeight() > 0 ? overflow.ActualHeight() : 44);
+        b.Padding({0, 0, 0, 0});
+        muxc::FontIcon icon;
+        icon.Glyph(L"\xE896");  // (Download)
+        icon.FontSize(15);
+        b.Content(icon);
+        winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(b, L"Downloads");
+        muxc::ToolTipService::SetToolTip(b, box_value(L"Downloads"));
+        muxc::Grid::SetColumn(b, header.ColumnDefinitions().Size() > 2 ? 1 : 0);
+        b.HorizontalAlignment(mux::HorizontalAlignment::Right);
+        b.VerticalAlignment(mux::VerticalAlignment::Top);
+        b.Click([](wf::IInspectable const& sender, auto&&) {
+            try {
+                if (auto me = sender.try_as<muxc::Button>()) OpenDownloads(me);
+            } catch (...) {
+            }
+        });
+        header.Children().Append(b);
+        t_sbDownloads.push_back({winrt::make_weak(header), winrt::make_weak(b)});
+        Log("mac: downloads button added to the sidebar");
+    }
+    // Dia's own toolbar button goes, where its list can be opened from ours.
+    for (auto h : Nodes(L"DownloadsHost")) {
+        auto host = Obj<mux::FrameworkElement>(h);
+        if (!host) continue;
+        auto b = FindIn(host, [](const mux::DependencyObject& d) { return (bool)d.try_as<muxc::Button>(); }).try_as<muxc::Button>();
+        if (!b || !b.Flyout()) continue;
+        bool known = false;
+        for (auto& x : t_hiddenDownloads)
+            if (x.el.get() == host) known = true;
+        if (!known) t_hiddenDownloads.push_back({winrt::make_weak(host), LocalValue(host, mux::UIElement::VisibilityProperty())});
+        if (host.Visibility() != mux::Visibility::Collapsed) host.Visibility(mux::Visibility::Collapsed);
+    }
+}
+
+// ---------------------------------------------------------------- theme (Settings > macOS Look > Theme)
+static std::vector<mux::XamlRoot> OurRoots();
+// Theme colors laid over Dia's own gradient tint, light / dark / auto, and a fine grain that breaks up
+// the steps (banding) an 8-bit display shows in Dia's soft gradients.
+
+static std::vector<uint32_t> ThemeColors() {
+    std::vector<uint32_t> out;
+    std::wstring v = Engine_TweakValue(L"macThemeColors");
+    size_t i = 0;
+    while (i < v.size() && out.size() < 3) {
+        size_t j = v.find(L',', i);
+        std::wstring part = v.substr(i, j == std::wstring::npos ? std::wstring::npos : j - i);
+        if (part.size() == 6) out.push_back(0xFF000000 | (uint32_t)wcstoul(part.c_str(), nullptr, 16));
+        if (j == std::wstring::npos) break;
+        i = j + 1;
+    }
+    return out;
+}
+
+static int Pct(const wchar_t* key, int def) {
+    std::wstring v = Engine_TweakValue(key);
+    if (v.empty()) return def;
+    return (std::max)(0, (std::min)(100, _wtoi(v.c_str())));
+}
+
+static bool IsGradient(const muxm::Brush& b) { return b && (b.try_as<muxm::LinearGradientBrush>() || b.try_as<muxm::RadialGradientBrush>()); }
+
+// Dia's soft background layers: borders filled with a gradient, with nothing inside them.
+static thread_local std::vector<winrt::weak_ref<muxc::Border>> t_layers;
+static void FindLayers() {
+    static thread_local unsigned long long rev = ~0ull;
+    auto now = Engine_TreeRevision();
+    if (now == rev) return;
+    rev = now;
+    std::vector<InstanceHandle> borders;
+    Engine_ForEachNode([&](const NodeRef& n) {
+        if (n.type.size() >= 15 && n.type.compare(n.type.size() - 15, 15, L"Controls.Border") == 0) borders.push_back(n.handle);
+    });
+    t_layers.clear();
+    std::string report;
+    for (auto h : borders) {
+        auto b = Obj<muxc::Border>(h);
+        if (!b || b.Child() || b.ActualWidth() < 150 || b.ActualHeight() < 150) continue;
+        bool tint = b.Name().size() > 3 && std::wstring_view(b.Name()).ends_with(L"Tint");
+        if (!IsGradient(b.Background()) && !tint) continue;
+        t_layers.push_back(winrt::make_weak(b));
+        if (report.size() < 6000) report += Chain(b, 6) + "\n";
+    }
+    if (!report.empty() && !Reported(L"gradient layers")) Report(L"gradient layers", report);
+}
+
+// The grain: one 1024 px tile of soft noise, shared, shown over each layer at a few percent.
+static muxm::Imaging::WriteableBitmap GrainBitmap() {
+    static thread_local muxm::Imaging::WriteableBitmap wb{nullptr};
+    if (wb) return wb;
+    const int n = 1024;
+    wb = muxm::Imaging::WriteableBitmap(n, n);
+    uint8_t* px = nullptr;
+    wb.PixelBuffer().as<::Windows::Storage::Streams::IBufferByteAccess>()->Buffer(&px);
+    uint32_t x = 0x9E3779B9u;
+    for (int i = 0; i < n * n; i++) {
+        x ^= x << 13, x ^= x >> 17, x ^= x << 5;  // xorshift
+        uint8_t g = (uint8_t)(x >> 24);
+        px[i * 4 + 0] = g, px[i * 4 + 1] = g, px[i * 4 + 2] = g, px[i * 4 + 3] = 255;
+    }
+    wb.Invalidate();
+    return wb;
+}
+
+struct Grained {
+    winrt::weak_ref<muxc::Border> layer;
+    winrt::weak_ref<muxc::Image> image;
+};
+static thread_local std::vector<Grained> t_grain;
+
+static void UpdateGrain() {
+    int pct = Engine_TweakOn(L"macLook") ? Pct(L"macGrain", 30) : 0;
+    if (pct == 0) {
+        for (auto& g : t_grain)
+            if (auto i = g.image.get()) RemoveFromParent(i);
+        t_grain.clear();
+        return;
+    }
+    double op = pct * 0.0007;  // 100 % = 7 % noise: enough to dither, too little to look dirty
+    std::erase_if(t_grain, [](const Grained& g) { return !g.layer.get() || !g.image.get(); });
+    for (auto& w : t_layers) {
+        auto layer = w.get();
+        if (!layer) continue;
+        Grained* known = nullptr;
+        for (auto& g : t_grain)
+            if (g.layer.get() == layer) known = &g;
+        if (known) {
+            if (auto i = known->image.get(); i && std::abs(i.Opacity() - op) > 0.0001) i.Opacity(op);
+            continue;
+        }
+        auto parent = muxm::VisualTreeHelper::GetParent(layer).try_as<muxc::Grid>();  // (a Grid: stacking adds no room)
+        if (!parent) continue;
+        muxc::Image img;
+        img.Name(L"diatweaksGrain");
+        img.Source(GrainBitmap());
+        img.Stretch(muxm::Stretch::UniformToFill);
+        img.IsHitTestVisible(false);
+        img.Opacity(op);
+        img.Width(layer.ActualWidth());
+        img.Height(layer.ActualHeight());
+        img.HorizontalAlignment(layer.HorizontalAlignment());
+        img.VerticalAlignment(layer.VerticalAlignment());
+        img.Margin(layer.Margin());
+        muxc::Grid::SetRow(img, muxc::Grid::GetRow(layer));
+        muxc::Grid::SetColumn(img, muxc::Grid::GetColumn(layer));
+        muxc::Grid::SetRowSpan(img, muxc::Grid::GetRowSpan(layer));
+        muxc::Grid::SetColumnSpan(img, muxc::Grid::GetColumnSpan(layer));
+        uint32_t at = 0;
+        parent.Children().IndexOf(layer, at);
+        parent.Children().InsertAt(at + 1, img);  // (right above the gradient, under everything else)
+        // Follow the layer's size (the sidebar can be resized).
+        winrt::weak_ref<muxc::Image> wi = img;
+        layer.SizeChanged([wi](wf::IInspectable const& sender, auto&&) {
+            try {
+                auto i = wi.get();
+                auto l = sender.try_as<mux::FrameworkElement>();
+                if (i && l) i.Width(l.ActualWidth()), i.Height(l.ActualHeight());
+            } catch (...) {
+            }
+        });
+        t_grain.push_back({winrt::make_weak(layer), winrt::make_weak(img)});
+    }
+}
+
+// Theme colors: a soft diagonal gradient through up to three colors, over Dia's "...Tint" layers.
+struct Tinted {
+    winrt::weak_ref<muxc::Border> layer;
+    wf::IInspectable saved{nullptr};
+    int64_t token = 0;
+};
+static thread_local std::vector<Tinted> t_tinted;
+static thread_local muxm::Brush t_themeBrush{nullptr};
+static thread_local std::wstring t_themeSig;
+
+static muxm::Brush ThemeBrush(const std::vector<uint32_t>& colors, int intensity) {
+    muxm::LinearGradientBrush g;
+    g.StartPoint({0, 0});
+    g.EndPoint({1, 1});
+    uint8_t a = (uint8_t)(intensity * 2.3);
+    for (size_t i = 0; i < colors.size(); i++) {
+        muxm::GradientStop st;
+        auto c = colors[i];
+        st.Color(Color{a, (uint8_t)(c >> 16), (uint8_t)(c >> 8), (uint8_t)c});
+        st.Offset(colors.size() == 1 ? 0.0 : (double)i / (colors.size() - 1));
+        g.GradientStops().Append(st);
+    }
+    if (colors.size() == 1) {  // (one color: a gentle fade of it)
+        muxm::GradientStop st;
+        auto c = colors[0];
+        st.Color(Color{(uint8_t)(a * 0.55), (uint8_t)(c >> 16), (uint8_t)(c >> 8), (uint8_t)c});
+        st.Offset(1.0);
+        g.GradientStops().Append(st);
+    }
+    return g;
+}
+
+static void Untint() {
+    for (auto& t : t_tinted)
+        if (auto l = t.layer.get()) {
+            try {
+                if (t.token) l.UnregisterPropertyChangedCallback(muxc::Border::BackgroundProperty(), t.token);
+                PutBack(l, muxc::Border::BackgroundProperty(), t.saved);
+            } catch (...) {
+            }
+        }
+    t_tinted.clear();
+    t_themeBrush = nullptr;
+    t_themeSig.clear();
+}
+
+static void UpdateTint() {
+    auto colors = MacOn(L"macLook") ? ThemeColors() : std::vector<uint32_t>{};
+    if (colors.empty()) return Untint();
+    int intensity = Pct(L"macThemeIntensity", 60);
+    std::wstring sig = Engine_TweakValue(L"macThemeColors") + L"|" + std::to_wstring(intensity);
+    if (sig != t_themeSig) {
+        t_themeSig = sig;
+        t_themeBrush = ThemeBrush(colors, intensity);
+        for (auto& t : t_tinted)
+            if (auto l = t.layer.get()) l.Background(t_themeBrush);
+    }
+    std::erase_if(t_tinted, [](const Tinted& t) { return !t.layer.get(); });
+    for (auto& w : t_layers) {
+        auto layer = w.get();
+        if (!layer || !(layer.Name().size() > 3 && std::wstring_view(layer.Name()).ends_with(L"Tint"))) continue;
+        bool known = false;
+        for (auto& t : t_tinted)
+            if (t.layer.get() == layer) known = true;
+        if (known) continue;
+        Tinted t;
+        t.layer = winrt::make_weak(layer);
+        t.saved = LocalValue(layer, muxc::Border::BackgroundProperty());
+        layer.Background(t_themeBrush);
+        // Dia repaints its tint (a space switch, its own theme): ours goes back on top.
+        t.token = layer.RegisterPropertyChangedCallback(muxc::Border::BackgroundProperty(),
+                                                        [](mux::DependencyObject const& d, mux::DependencyProperty const&) {
+                                                            try {
+                                                                auto b = d.try_as<muxc::Border>();
+                                                                if (b && t_themeBrush && b.Background() != t_themeBrush) b.Background(t_themeBrush);
+                                                            } catch (...) {
+                                                            }
+                                                        });
+        t_tinted.push_back(t);
+    }
+}
+
+// Light / Dark / Auto (Auto: Dia decides, as without this tweak).
+static thread_local std::vector<std::pair<winrt::weak_ref<mux::FrameworkElement>, wf::IInspectable>> t_modeRoots;
+static void UpdateMode() {
+    std::wstring mode = MacOn(L"macLook") ? Engine_TweakValue(L"macThemeMode") : L"auto";
+    if (mode != L"light" && mode != L"dark") {
+        for (auto& [w, saved] : t_modeRoots)
+            if (auto fe = w.get()) PutBack(fe, mux::FrameworkElement::RequestedThemeProperty(), saved);
+        t_modeRoots.clear();
+        return;
+    }
+    auto want = mode == L"light" ? mux::ElementTheme::Light : mux::ElementTheme::Dark;
+    for (auto& root : OurRoots()) {
+        auto fe = root.Content().try_as<mux::FrameworkElement>();
+        if (!fe) continue;
+        bool known = false;
+        for (auto& [w, saved] : t_modeRoots)
+            if (w.get() == fe) known = true;
+        if (!known) t_modeRoots.push_back({winrt::make_weak(fe), LocalValue(fe, mux::FrameworkElement::RequestedThemeProperty())});
+        if (fe.RequestedTheme() != want) fe.RequestedTheme(want);
+    }
+}
+
+// The downloads list: its flyout (on Dia's downloads button) is told before it opens to use a window of
+// its own with Windows' acrylic, the only blur that can show the web page behind it.
+struct FlyoutBlur {
+    winrt::weak_ref<muxc::Primitives::FlyoutBase> fly;
+    wf::IInspectable savedBackdrop{nullptr}, savedConstrain{nullptr};
+};
+static thread_local std::vector<FlyoutBlur> t_flyoutBlur;
+
+static void UpdateDownloadsFlyout() {
+    using FB = muxc::Primitives::FlyoutBase;
+    if (!MacOn(L"macControls")) {
+        for (auto& x : t_flyoutBlur)
+            if (auto f = x.fly.get()) {
+                try {
+                    PutBack(f, FB::SystemBackdropProperty(), x.savedBackdrop);
+                    PutBack(f, FB::ShouldConstrainToRootBoundsProperty(), x.savedConstrain);
+                } catch (...) {
+                }
+            }
+        t_flyoutBlur.clear();
+        return;
+    }
+    std::erase_if(t_flyoutBlur, [](const FlyoutBlur& x) { return !x.fly.get(); });
+    for (auto h : Nodes(L"DownloadsHost")) {
+        auto host = Obj<mux::FrameworkElement>(h);
+        if (!host) continue;
+        FindIn(host, [&](const mux::DependencyObject& d) {
+            auto b = d.try_as<muxc::Button>();
+            if (!b) return false;
+            muxc::Primitives::FlyoutBase f = b.Flyout();
+            if (!f) return false;
+            for (auto& x : t_flyoutBlur)
+                if (x.fly.get() == f) return true;
+            FlyoutBlur x;
+            x.fly = winrt::make_weak(f);
+            x.savedBackdrop = LocalValue(f, FB::SystemBackdropProperty());
+            x.savedConstrain = LocalValue(f, FB::ShouldConstrainToRootBoundsProperty());
+            f.ShouldConstrainToRootBounds(false);
+            f.SystemBackdrop(muxm::DesktopAcrylicBackdrop());
+            t_flyoutBlur.push_back(x);
+            Log("mac: downloads list set to blur what's behind it");
+            return true;
+        });
+    }
+}
+
 static std::vector<mux::XamlRoot> OurRoots() {
     std::vector<mux::XamlRoot> roots;
     for (auto name : {L"NavigationBarHost", L"WindowDragHeader"})
@@ -1645,6 +2179,12 @@ static void UpdatePopups() {
                 if (p.popup.get() == popup) seen = &p;
             if (seen) {
                 seen->visited = true;
+                if (seen->kind == L"downloads") {  // (Dia may reset the backdrop each time it opens)
+                    try {
+                        if (!popup.ShouldConstrainToRootBounds() && !popup.SystemBackdrop()) popup.SystemBackdrop(muxm::DesktopAcrylicBackdrop());
+                    } catch (...) {
+                    }
+                }
                 if (auto surf = seen->surface.get(); surf && !popup.ShouldConstrainToRootBounds())
                     CutWindowCorners(*seen, child, surf);
                 continue;
@@ -1670,13 +2210,9 @@ static void UpdatePopups() {
                 if (!popup.ShouldConstrainToRootBounds()) CutWindowCorners(sp, child, surface);
             }
             if (kind == L"tab search") FlattenTextBoxes(sp, child);
-            if (kind == L"tab preview")  // (its row of buttons: rounder, like the Mac's)
-                if (auto row = Named(child, L"ActionsRow"))
-                    FindIn(row, [](const mux::DependencyObject& d) {
-                        if (d.try_as<muxc::Button>()) SetRadius(d, 8);
-                        return false;
-                    });
+            if (kind == L"tab preview") MacPreview(child);
             sp.visited = true;
+            sp.kind = kind;
             t_popups.push_back(std::move(sp));
         }
     }
@@ -1706,6 +2242,7 @@ void Mac_Tick() {
     tick++;
     Stage("window buttons", [] { UpdateLights(); });  // every tick: follows window focus and the sidebar promptly
     if (tick % 2 == 0) Stage("popups", [] { UpdatePopups(); });
+    if (tick % 5 == 0) Stage("downloads blur", [] { UpdateDownloadsFlyout(); });
     if (tick % 3 == 0) {
         Stage("send buttons", [] {
             bool controls = MacOn(L"macControls");
@@ -1735,4 +2272,13 @@ void Mac_Tick() {
         });
     }
     if (tick % 10 == 0) Stage("controls", [] { UpdateResources(); });
+    if (tick % 4 == 0) {
+        Stage("sidebar downloads", [] { UpdateSidebarDownloads(); });
+        Stage("theme", [] {
+            FindLayers();
+            UpdateGrain();
+            UpdateTint();
+            UpdateMode();
+        });
+    }
 }
