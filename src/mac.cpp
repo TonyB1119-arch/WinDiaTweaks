@@ -27,6 +27,7 @@
 #include <winrt/Microsoft.UI.Content.h>
 #include <winrt/Windows.Graphics.h>
 #include <winrt/Microsoft.UI.Composition.h>
+#include <winrt/Microsoft.UI.Dispatching.h>
 #include <winrt/Microsoft.UI.Xaml.Hosting.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.h>
@@ -194,15 +195,18 @@ static const double kAfterLights = 12;  // between the green button and Dia's lo
 struct LightColors {
     uint32_t fill, stroke, glyph;
 };
-static const LightColors kClose{0xFFFF5F57, 0xFFE2463F, 0xFF4D0000};
-static const LightColors kMin{0xFFFEBC2E, 0xFFE1A116, 0xFF995700};
-static const LightColors kZoom{0xFF28C840, 0xFF12AC28, 0xFF006500};
+static const LightColors kClose{0xFFFF5F57, 0xFFE0443E, 0xFF8C1A10};
+static const LightColors kMin{0xFFFEBC2E, 0xFFDEA123, 0xFF985712};
+static const LightColors kZoom{0xFF28C840, 0xFF1AAB29, 0xFF0A6414};
 
 struct Light {
     winrt::weak_ref<muxc::Button> button;
     winrt::weak_ref<muxc::Border> dot;  // a 12 px round border (the same kind of element Dia draws its own buttons with)
-    winrt::weak_ref<muxc::FontIcon> glyph;  // ×, − or + (shown while the pointer is over the buttons)
+    winrt::weak_ref<mux::FrameworkElement> glyph;  // ×, − or the full-screen triangles (shown while the pointer is over the row)
+    winrt::weak_ref<mux::FrameworkElement> shine;
     LightColors colors;
+    bool glyphShown = false;
+    bool dragging = false;  // pressed, and the pointer is pulling it (it stretches after the pointer)
 };
 
 struct Lights {
@@ -212,7 +216,9 @@ struct Lights {
     winrt::weak_ref<muxc::StackPanel> panel;
     winrt::Windows::Foundation::Numerics::float3 logoTranslation{};  // Dia's own, put back when off
     bool hover = false, inactive = false, dark = false;
-    int hovered = -1;  // which button the pointer is on (it grows a little)
+    int hovered = -1;  // which button the pointer is on (it springs up a little)
+    bool polled = false;  // the hover came from the tick's own pointer check (so that check also ends it)
+    int drag = -1;        // the button being held and pulled
     bool confirmed = false;  // seen on screen, inside the window: only then do Windows' buttons hide
     int age = 0;             // ticks since added (the report is written once they've settled)
     Light l[3];
@@ -241,64 +247,159 @@ static uint32_t Dim(uint32_t c, int pct) {
     return (c & 0xFF000000) | (r << 16) | (g << 8) | b;
 }
 
-// Grows or shrinks a button around its middle (hover: a touch bigger, pressed: pushed in), animated.
-static void ScaleLight(const mux::UIElement& el, float to, int ms) {
+// ---- jelly: the buttons move on springs (Windows' own natural-motion animations), so they overshoot and
+// settle softly: a hover springs a button up a touch, a press pushes it in. Held and pulled, a button
+// stretches after the pointer like jelly; let go, it springs back to its spot, wobbling as it settles.
+static void Spring(const mux::UIElement& el, float sx, float sy, float damping, int periodMs, float vx = 0, float vy = 0) {
     try {
         auto v = winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(el);
         v.CenterPoint({(float)kLight / 2, (float)kLight / 2, 0});
-        auto c = v.Compositor();
-        auto a = c.CreateVector3KeyFrameAnimation();
-        a.InsertKeyFrame(1.0f, {to, to, 1.0f}, c.CreateCubicBezierEasingFunction({0.25f, 0.1f}, {0.25f, 1.0f}));
-        a.Duration(std::chrono::milliseconds(ms));
+        auto a = v.Compositor().CreateSpringVector3Animation();
+        a.FinalValue(wf::IReference<winrt::Windows::Foundation::Numerics::float3>(winrt::Windows::Foundation::Numerics::float3{sx, sy, 1.0f}));
+        a.DampingRatio(damping);
+        a.Period(std::chrono::milliseconds(periodMs));
+        if (vx != 0 || vy != 0) a.InitialVelocity({vx, vy, 0});
         v.StartAnimation(L"Scale", a);
     } catch (...) {
     }
 }
 
-static const float kHoverScale = 1.12f, kPressScale = 0.86f;
+static const float kHoverScale = 1.16f, kPressScale = 0.84f;
+
+static void JellyEnter(const mux::UIElement& el) { Spring(el, kHoverScale, kHoverScale, 0.42f, 55); }
+static void JellyLeave(const mux::UIElement& el) { Spring(el, 1.0f, 1.0f, 0.5f, 60); }
+static void JellyPress(const mux::UIElement& el) { Spring(el, kPressScale, kPressScale, 0.75f, 35); }
+static void JellyRelease(const mux::UIElement& el, bool over) {
+    if (over) Spring(el, kHoverScale, kHoverScale, 0.35f, 55);  // (a little bounce out)
+    else JellyLeave(el);
+}
+
+// The pull: the color stretches toward the pointer (longer along the pull, thinner across it, its middle
+// following part of the way); the glyph and the highlight ride along without stretching.
+static winrt::Microsoft::UI::Composition::Visual VisualOf(const mux::UIElement& el) {
+    return winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(el);
+}
+static void SetTranslation(const mux::UIElement& el, float x, float y) {
+    auto v = VisualOf(el);
+    v.StopAnimation(L"Translation");
+    v.Properties().InsertVector3(L"Translation", {x, y, 0});
+}
+static void SpringTranslationHome(const mux::UIElement& el, float damping, int periodMs) {
+    auto v = VisualOf(el);
+    auto a = v.Compositor().CreateSpringVector3Animation();
+    a.FinalValue(wf::IReference<winrt::Windows::Foundation::Numerics::float3>(winrt::Windows::Foundation::Numerics::float3{0, 0, 0}));
+    a.DampingRatio(damping);
+    a.Period(std::chrono::milliseconds(periodMs));
+    v.StartAnimation(L"Translation", a);
+}
+static void Pull(Light& l, double dx, double dy) {
+    try {
+        auto dot = l.dot.get();
+        if (!dot) return;
+        double len = std::hypot(dx, dy);
+        if (len < 0.5) return;
+        double pull = (std::min)(len, 46.0);
+        float stretch = (float)(1 + 0.022 * pull);          // up to about twice as long
+        float thin = 1.0f / std::sqrt(stretch);             // (keeps its size: thinner as it gets longer)
+        double move = (std::min)(pull * 0.32, 11.0);
+        float tx = (float)(dx / len * move), ty = (float)(dy / len * move);
+        auto v = VisualOf(dot);
+        v.CenterPoint({(float)kLight / 2, (float)kLight / 2, 0});
+        v.StopAnimation(L"Scale");
+        v.RotationAngleInDegrees((float)(std::atan2(dy, dx) * 180.0 / 3.14159265358979));
+        v.Scale({stretch, thin, 1.0f});
+        SetTranslation(dot, tx, ty);
+        if (auto g = l.glyph.get()) SetTranslation(g, tx * 0.8f, ty * 0.8f);
+        if (auto sh = l.shine.get()) SetTranslation(sh, tx * 0.8f, ty * 0.8f);
+    } catch (...) {
+    }
+}
+static void LetGo(Light& l) {
+    try {
+        if (auto dot = l.dot.get()) {
+            auto v = VisualOf(dot);
+            auto a = v.Compositor().CreateSpringVector3Animation();
+            a.FinalValue(wf::IReference<winrt::Windows::Foundation::Numerics::float3>(winrt::Windows::Foundation::Numerics::float3{1, 1, 1}));
+            a.DampingRatio(0.22f);
+            a.Period(std::chrono::milliseconds(75));
+            v.StartAnimation(L"Scale", a);
+            SpringTranslationHome(dot, 0.3f, 70);
+        }
+        if (auto g = l.glyph.get()) SpringTranslationHome(g, 0.3f, 70);
+        if (auto sh = l.shine.get()) SpringTranslationHome(sh, 0.3f, 70);
+    } catch (...) {
+    }
+}
+
+// Fades a button's glyph in or out (its own visual, so the XAML opacity stays put).
+static void FadeGlyph(const mux::UIElement& el, bool show) {
+    try {
+        auto v = winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(el);
+        auto c = v.Compositor();
+        auto a = c.CreateScalarKeyFrameAnimation();
+        a.InsertKeyFrame(1.0f, show ? 1.0f : 0.0f);
+        a.Duration(std::chrono::milliseconds(show ? 110 : 160));
+        v.StartAnimation(L"Opacity", a);
+    } catch (...) {
+    }
+}
 
 static uint32_t Mix(uint32_t a, uint32_t b, int pctB) {
     auto ch = [&](int sh) { return ((((a >> sh) & 0xFF) * (100 - pctB) + ((b >> sh) & 0xFF) * pctB) / 100) & 0xFF; };
     return (a & 0xFF000000) | (ch(16) << 16) | (ch(8) << 8) | ch(0);
 }
 
-// The old macOS "gel" look: deeper color at the rim, light pooling in the lower middle.
-static muxm::Brush Glossy(uint32_t base) {
+// Today's macOS look: a clean color, a little lighter at the top, with a soft light on the upper rim.
+static muxm::Brush LightFill(uint32_t base) {
     try {
-        muxm::RadialGradientBrush g;
-        g.Center({0.5f, 0.78f});
-        g.GradientOrigin({0.5f, 0.85f});
-        g.RadiusX(0.7);
-        g.RadiusY(0.75);
-        muxm::GradientStop inner, mid, outer;
-        inner.Color(Argb(Mix(base, 0xFFFFFFFF, 30)));
-        inner.Offset(0.0);
-        mid.Color(Argb(base));
-        mid.Offset(0.6);
-        outer.Color(Argb(Dim(base, 78)));
-        outer.Offset(1.0);
-        g.GradientStops().Append(inner);
-        g.GradientStops().Append(mid);
-        g.GradientStops().Append(outer);
+        muxm::LinearGradientBrush g;
+        g.StartPoint({0.5, 0});
+        g.EndPoint({0.5, 1});
+        muxm::GradientStop top, bottom;
+        top.Color(Argb(Mix(base, 0xFFFFFFFF, 16)));
+        top.Offset(0.0);
+        bottom.Color(Argb(base));
+        bottom.Offset(0.75);
+        g.GradientStops().Append(top);
+        g.GradientStops().Append(bottom);
         return g;
     } catch (...) {
         return Solid(base);
     }
 }
 
-// The shine across the top of each button: white fading to nothing.
+// The soft highlight across the top of each button: white fading to nothing.
 static muxm::Brush Shine() {
     muxm::LinearGradientBrush g;
     g.StartPoint({0.5, 0});
     g.EndPoint({0.5, 1});
     muxm::GradientStop a, b;
-    a.Color(Color{0x9C, 0xFF, 0xFF, 0xFF});
+    a.Color(Color{0x55, 0xFF, 0xFF, 0xFF});
     a.Offset(0);
     b.Color(Color{0x00, 0xFF, 0xFF, 0xFF});
     b.Offset(1);
     g.GradientStops().Append(a);
     g.GradientStops().Append(b);
     return g;
+}
+
+// The glyphs as shapes (drawn, not a font): ×, − and the two corner triangles of "full screen".
+static mux::FrameworkElement LightGlyph(int which) {
+    const wchar_t* data[3] = {L"M4.9,4.9 L9.1,9.1 M9.1,4.9 L4.9,9.1", L"M4.3,7 L9.7,7",
+                              L"M4.3,4.3 L8.5,4.3 L4.3,8.5 Z M9.7,9.7 L5.5,9.7 L9.7,5.5 Z"};
+    std::wstring x = L"<Path xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Width='14' Height='14' "
+                     L"Stretch='None' IsHitTestVisible='False' StrokeStartLineCap='Round' StrokeEndLineCap='Round' "
+                     L"StrokeLineJoin='Round' Data='";
+    x += data[which];
+    x += which == 2 ? L"' StrokeThickness='0.6'/>" : L"' StrokeThickness='1.45'/>";
+    return LoadXaml(x.c_str()).try_as<mux::FrameworkElement>();
+}
+
+static void ColorGlyph(const mux::FrameworkElement& g, int which, uint32_t color) {
+    if (auto path = g.try_as<muxsh::Path>()) {
+        path.Stroke(Solid(color));
+        if (which == 2) path.Fill(Solid(color));
+    }
 }
 
 // Colors and glyphs for one set of buttons. Each step on its own: one failing can't stop the rest.
@@ -316,9 +417,10 @@ static void PaintLights(Lights& s) {
         }
         uint32_t fill = gray ? (s.dark ? 0xFF4E4E50 : 0xFFDDDDDD) : l.colors.fill;
         uint32_t stroke = gray ? (s.dark ? 0xFF3E3E40 : 0xFFCFCFCF) : l.colors.stroke;
-        if (pressed && !gray) fill = Dim(fill, 80), stroke = Dim(stroke, 80);  // darker while held, as on macOS
+        if (!gray && pressed) fill = Dim(fill, 82), stroke = Dim(stroke, 82);  // darker while held, as on macOS
+        else if (!gray && s.hovered == i) fill = Mix(fill, 0xFFFFFFFF, 14);   // the one under the pointer lights up
         try {
-            dot.Background(Glossy(fill));
+            dot.Background(LightFill(fill));
             dot.BorderBrush(Solid(stroke));
         } catch (winrt::hresult_error const& e) {
             static thread_local bool told = false;
@@ -326,8 +428,9 @@ static void PaintLights(Lights& s) {
         }
         if (auto g = l.glyph.get()) {
             try {
-                g.Foreground(Solid(pressed ? Dim(l.colors.glyph, 70) : l.colors.glyph));
-                g.Opacity(s.hover ? 1.0 : 0.0);
+                ColorGlyph(g, i, pressed ? Dim(l.colors.glyph, 70) : l.colors.glyph);
+                bool show = s.hover || s.drag >= 0;  // (held: the glyphs stay while it's pulled away)
+                if (l.glyphShown != show) l.glyphShown = show, FadeGlyph(g, show);
             } catch (...) {
             }
         }
@@ -347,6 +450,21 @@ static Lights* LightsOf(const wf::IInspectable& panelOrChild) {
     return nullptr;
 }
 
+// The pointer moved onto button i (-1: off them all), from the buttons' own events or from the check on
+// each tick (which catches what the events can miss): springs, colors and glyphs follow.
+static void HoverLight(Lights& s, int i) {
+    bool over = i >= 0;
+    if (s.hovered == i && s.hover == over) return;
+    int was = s.hovered;
+    s.hovered = i;
+    s.hover = over;
+    if (was >= 0 && was != i)
+        if (auto b = s.l[was].button.get()) JellyLeave(b);
+    if (i >= 0 && i != was)
+        if (auto b = s.l[i].button.get()) JellyEnter(b);
+    PaintLights(s);
+}
+
 static muxc::StackPanel MakeLights(Lights& s) {
     muxc::StackPanel p;
     p.Name(L"diatweaksMacLights");
@@ -357,9 +475,6 @@ static muxc::StackPanel MakeLights(Lights& s) {
     p.Background(muxm::SolidColorBrush(Color{0, 0, 0, 0}));  // hover over the gaps counts too
     const LightColors* colors[3] = {&kClose, &kMin, &kZoom};
     const wchar_t* names[3] = {L"Close", L"Minimize", L"Maximize"};
-    // Segoe Fluent's ChromeClose (×), ChromeMinimize (−) and Add (+), small and dark, as on macOS.
-    const wchar_t* glyphs[3] = {L"\xE8BB", L"\xE921", L"\xE710"};
-    const double sizes[3] = {7.5, 8.5, 8.5};
     auto tmpl = BareTemplate();
     for (int i = 0; i < 3; i++) {
         muxc::Button b;
@@ -372,6 +487,7 @@ static muxc::StackPanel MakeLights(Lights& s) {
         b.IsTabStop(false);
         b.UseSystemFocusVisuals(false);
         winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(b, names[i]);
+        muxc::ToolTipService::SetToolTip(b, box_value(names[i]));
         muxc::Grid g;
         g.Width(kLight);
         g.Height(kLight);
@@ -380,78 +496,140 @@ static muxc::StackPanel MakeLights(Lights& s) {
         dot.Width(kLight);
         dot.Height(kLight);
         dot.CornerRadius({kLight / 2, kLight / 2, kLight / 2, kLight / 2});
-        dot.BorderThickness({0.75, 0.75, 0.75, 0.75});
-        dot.Background(Glossy(colors[i]->fill));  // (colored from the start; PaintLights keeps it right)
+        dot.BorderThickness({0.6, 0.6, 0.6, 0.6});
+        dot.Background(LightFill(colors[i]->fill));  // (colored from the start; PaintLights keeps it right)
         dot.BorderBrush(Solid(colors[i]->stroke));
         g.Children().Append(dot);
-        muxc::Border shine;  // the glassy highlight in the top half
-        shine.Width(kLight * 0.58);
-        shine.Height(kLight * 0.38);
-        shine.CornerRadius({kLight * 0.31, kLight * 0.31, kLight * 0.21, kLight * 0.21});
+        muxc::Border shine;  // the soft light on the top rim
+        shine.Width(kLight * 0.62);
+        shine.Height(kLight * 0.34);
+        shine.CornerRadius({kLight * 0.31, kLight * 0.31, kLight * 0.17, kLight * 0.17});
         shine.HorizontalAlignment(mux::HorizontalAlignment::Center);
         shine.VerticalAlignment(mux::VerticalAlignment::Top);
-        shine.Margin({0, kLight * 0.08, 0, 0});
+        shine.Margin({0, kLight * 0.07, 0, 0});
         shine.Background(Shine());
         shine.IsHitTestVisible(false);
         g.Children().Append(shine);
-        muxc::FontIcon glyph;
-        glyph.FontFamily(muxm::FontFamily(L"Segoe Fluent Icons, Segoe MDL2 Assets"));
-        glyph.Glyph(glyphs[i]);
-        glyph.FontSize(sizes[i]);
-        glyph.FontWeight(winrt::Windows::UI::Text::FontWeight{700});
-        glyph.HorizontalAlignment(mux::HorizontalAlignment::Center);
-        glyph.VerticalAlignment(mux::VerticalAlignment::Center);
-        glyph.Foreground(Solid(colors[i]->glyph));
-        glyph.Opacity(0);
-        glyph.IsHitTestVisible(false);
-        g.Children().Append(glyph);
+        s.l[i].shine = winrt::make_weak(shine);
+        for (mux::UIElement e : {mux::UIElement(dot), mux::UIElement(shine)})
+            winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview::SetIsTranslationEnabled(e, true);
+        if (auto glyph = LightGlyph(i)) {
+            glyph.HorizontalAlignment(mux::HorizontalAlignment::Center);
+            glyph.VerticalAlignment(mux::VerticalAlignment::Center);
+            ColorGlyph(glyph, i, colors[i]->glyph);
+            g.Children().Append(glyph);
+            winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview::SetIsTranslationEnabled(glyph, true);
+            try {
+                winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(glyph).Opacity(0);
+            } catch (...) {
+            }
+            s.l[i].glyph = winrt::make_weak(glyph);
+        } else {
+            Log("mac: window button glyph couldn't be drawn");
+        }
         b.Content(g);
         b.Click([i](wf::IInspectable const& sender, auto&&) {
             if (auto fe = sender.try_as<mux::FrameworkElement>()) WindowCommand(fe, i);
         });
-        // Pressed: pushed in and darker; let go: back to hover size.
+        // Pressed: pushed in and darker; let go: bounces back out.
         b.RegisterPropertyChangedCallback(muxc::Primitives::ButtonBase::IsPressedProperty(),
                                           [i](mux::DependencyObject const& d, mux::DependencyProperty const&) {
                                               auto btn = d.try_as<muxc::Button>();
                                               if (!btn) return;
                                               Lights* ls = LightsOf(btn);
-                                              bool down = btn.IsPressed();
-                                              ScaleLight(btn, down ? kPressScale : (ls && ls->hovered == i ? kHoverScale : 1.0f), down ? 80 : 160);
+                                              if (btn.IsPressed()) JellyPress(btn);
+                                              else JellyRelease(btn, ls && ls->hovered == i);
                                               RepaintAll();
                                           });
-        // Hover: this one grows a touch. (Buttons mark pointer events handled: listen to handled ones too.)
+        // Held and pulled: the button stretches after the pointer (the button keeps the pointer while held,
+        // so this follows it anywhere); let go anywhere, it springs back home. Released off the button
+        // there's no click, as on macOS.
+        b.AddHandler(mux::UIElement::PointerPressedEvent(),
+                     winrt::box_value(mux::Input::PointerEventHandler([i](wf::IInspectable const& sender, mux::Input::PointerRoutedEventArgs const& e) {
+                         auto btn = sender.try_as<muxc::Button>();
+                         Lights* ls = LightsOf(sender);
+                         if (!btn || !ls || !e.GetCurrentPoint(btn).Properties().IsLeftButtonPressed()) return;
+                         ls->drag = i;
+                         ls->l[i].dragging = true;
+                         btn.CapturePointer(e.Pointer());
+                     })),
+                     true);
+        b.AddHandler(mux::UIElement::PointerMovedEvent(),
+                     winrt::box_value(mux::Input::PointerEventHandler([i](wf::IInspectable const& sender, mux::Input::PointerRoutedEventArgs const& e) {
+                         auto btn = sender.try_as<muxc::Button>();
+                         Lights* ls = LightsOf(sender);
+                         if (!btn || !ls || !ls->l[i].dragging) return;
+                         auto at = e.GetCurrentPoint(btn).Position();
+                         Pull(ls->l[i], at.X - kLight / 2, at.Y - kLight / 2);
+                     })),
+                     true);
+        auto letGo = winrt::box_value(mux::Input::PointerEventHandler([i](wf::IInspectable const& sender, auto&&) {
+            Lights* ls = LightsOf(sender);
+            if (!ls || !ls->l[i].dragging) return;
+            ls->l[i].dragging = false;
+            ls->drag = -1;
+            LetGo(ls->l[i]);
+            PaintLights(*ls);
+        }));
+        b.AddHandler(mux::UIElement::PointerReleasedEvent(), letGo, true);
+        b.AddHandler(mux::UIElement::PointerCaptureLostEvent(), letGo, true);
+        b.AddHandler(mux::UIElement::PointerCanceledEvent(), letGo, true);
+        // Hover. (Buttons mark pointer events handled: listen to handled ones too.)
         b.AddHandler(mux::UIElement::PointerEnteredEvent(),
                      winrt::box_value(mux::Input::PointerEventHandler([i](wf::IInspectable const& sender, auto&&) {
-                         if (Lights* ls = LightsOf(sender)) ls->hovered = i;
-                         if (auto e = sender.try_as<mux::UIElement>()) ScaleLight(e, kHoverScale, 140);
+                         if (Lights* ls = LightsOf(sender)) HoverLight(*ls, i);
                      })),
                      true);
         b.AddHandler(mux::UIElement::PointerExitedEvent(),
                      winrt::box_value(mux::Input::PointerEventHandler([i](wf::IInspectable const& sender, auto&&) {
-                         if (Lights* ls = LightsOf(sender); ls && ls->hovered == i) ls->hovered = -1;
-                         if (auto e = sender.try_as<mux::UIElement>()) ScaleLight(e, 1.0f, 180);
+                         if (Lights* ls = LightsOf(sender); ls && ls->hovered == i) {
+                             ls->hovered = -1;  // (still over the row: the glyphs stay)
+                             if (auto e = sender.try_as<mux::UIElement>()) JellyLeave(e);
+                             PaintLights(*ls);
+                         }
                      })),
                      true);
         p.Children().Append(b);
         s.l[i].button = winrt::make_weak(b);
         s.l[i].dot = winrt::make_weak(dot);
-        s.l[i].glyph = winrt::make_weak(glyph);
         s.l[i].colors = *colors[i];
     }
     // Over any of the three: all show their glyph (macOS shows them together).
     p.AddHandler(mux::UIElement::PointerEnteredEvent(),
                  winrt::box_value(mux::Input::PointerEventHandler([](wf::IInspectable const& sender, auto&&) {
-                     if (Lights* ls = LightsOf(sender)) ls->hover = true, PaintLights(*ls);
+                     if (Lights* ls = LightsOf(sender); ls && !ls->hover) ls->hover = true, PaintLights(*ls);
                  })),
                  true);
     p.AddHandler(mux::UIElement::PointerExitedEvent(),
                  winrt::box_value(mux::Input::PointerEventHandler([](wf::IInspectable const& sender, auto&&) {
-                     if (Lights* ls = LightsOf(sender)) ls->hover = false, PaintLights(*ls);
+                     if (Lights* ls = LightsOf(sender)) HoverLight(*ls, -1);
                  })),
                  true);
     // A press on the buttons' row must not reach Dia's sidebar handler (which drags the window).
     p.PointerPressed([](auto&&, mux::Input::PointerRoutedEventArgs const& e) { e.Handled(true); });
     return p;
+}
+
+// Where the pointer is, checked on each tick: which button it's over (-1: off the row, -2: in a gap). Windows can keep the
+// pointer's events from the sidebar's top strip (it can be the window's drag area), so this is what
+// makes the glyphs and the springs show up regardless.
+static int PointerOnLights(Lights& s) {
+    auto p = s.panel.get();
+    if (!p || !p.XamlRoot() || !Shown(p)) return -1;
+    HWND top = TopOf(p);
+    POINT pt;
+    if (!top || !GetCursorPos(&pt) || !ScreenToClient(top, &pt)) return -1;
+    double scale = p.XamlRoot().RasterizationScale();
+    if (scale <= 0) scale = 1;
+    auto at = p.TransformToVisual(nullptr).TransformPoint({0, 0});
+    double x = pt.x / scale - at.X, y = pt.y / scale - at.Y;
+    const double pad = 3;  // (a little slack around the row, as on macOS)
+    if (y < -pad || y > kLight + pad || x < -pad || x > kLightsW + pad) return -1;
+    for (int i = 0; i < 3; i++) {  // (a gap between two buttons is the row, but no button: -2)
+        double left = i * (kLight + kLightGap);
+        if (x >= left - 1 && x <= left + kLight + 1) return i;
+    }
+    return -2;
 }
 
 static std::string U8(const std::wstring& w) {
@@ -614,6 +792,14 @@ static void UpdateLights() {
         if (inactive != s->inactive || dark != s->dark || !dot || !dot.Background()) {
             s->inactive = inactive, s->dark = dark;
             PaintLights(*s);
+        }
+        // The pointer, checked here too: starts the hover if the events didn't, ends the hovers it started.
+        if (s->drag < 0) try {
+            int at = PointerOnLights(*s);
+            if (at >= 0 && (!s->hover || s->hovered != at)) s->polled = true, HoverLight(*s, at);
+            else if (at == -2 && !s->hover) s->polled = true, s->hover = true, PaintLights(*s);
+            else if (at == -1 && s->polled) s->polled = false, HoverLight(*s, -1);
+        } catch (...) {
         }
     }
     // Headers that went away (window closed), or buttons Dia threw out with a rebuilt header.
@@ -1837,13 +2023,27 @@ static muxc::Button DiaButtonIn(const wchar_t* hostName, const wchar_t* buttonNa
     return any;
 }
 
+// The list opens from our button: below it in the header, above it at the bottom of the sidebar.
+static void ShowDownloadsAt(const muxc::Primitives::FlyoutBase& f, const muxc::Button& from) {
+    muxc::Primitives::FlyoutShowOptions opts;
+    opts.Placement(MacOn(L"macSidebarButtonsBottom") ? muxc::Primitives::FlyoutPlacementMode::TopEdgeAlignedLeft
+                                                     : muxc::Primitives::FlyoutPlacementMode::BottomEdgeAlignedLeft);
+    f.ShowAt(from, opts);
+}
+
+// Our sidebar Downloads button in this window (laid out and showing), if there is one.
+static muxc::Button OurDownloadsButton(const mux::XamlRoot& root) {
+    if (!MacOn(L"macDownloadsInSidebar")) return nullptr;
+    for (auto h : Nodes(L"diatweaksMacDownloads"))
+        if (auto b = Obj<muxc::Button>(h); b && (!root || b.XamlRoot() == root) && b.ActualWidth() > 0 && Shown(b)) return b;
+    return nullptr;
+}
+
 static void OpenDownloads(const muxc::Button& from) {
     auto dia = DiaButtonIn(L"DownloadsHost", nullptr, from.XamlRoot());
     if (!dia) return;
     if (auto f = dia.Flyout()) {
-        muxc::Primitives::FlyoutShowOptions opts;
-        opts.Placement(muxc::Primitives::FlyoutPlacementMode::BottomEdgeAlignedLeft);
-        f.ShowAt(from, opts);
+        ShowDownloadsAt(f, from);
     } else {
         winrt::Microsoft::UI::Xaml::Automation::Peers::ButtonAutomationPeer(dia).Invoke();  // (Dia opens it itself)
     }
@@ -1882,6 +2082,8 @@ static muxc::Button SidebarButton(const muxc::Button& like, const wchar_t* glyph
     muxc::ToolTipService::SetToolTip(b, box_value(tip));
     return b;
 }
+
+static void HookDownloadsOpening(const muxc::Primitives::FlyoutBase& f);
 
 struct Tray {
     winrt::weak_ref<muxc::Grid> header;
@@ -1956,7 +2158,7 @@ static void UpdateSidebarButtons() {
         try {
             if (bottom) {
                 // A bar along the bottom of the sidebar (the last row of Dia's sidebar grid, otherwise
-                // only used by its space switcher), buttons at its right end, tab search last.
+                // only used by its space switcher): Chat and Downloads at its left end, tab search at its right.
                 auto paging = muxm::VisualTreeHelper::GetParent(header).try_as<muxc::Grid>();
                 if (!paging) continue;
                 muxc::Grid bar;
@@ -1966,18 +2168,24 @@ static void UpdateSidebarButtons() {
                 bar.VerticalAlignment(mux::VerticalAlignment::Bottom);
                 int rows = (int)paging.RowDefinitions().Size();
                 muxc::Grid::SetRow(bar, rows > 0 ? rows - 1 : 0);
+                muxc::StackPanel right;
+                right.Name(L"diatweaksMacTrayRight");
+                right.Orientation(muxc::Orientation::Horizontal);
+                right.HorizontalAlignment(mux::HorizontalAlignment::Right);
+                right.VerticalAlignment(mux::VerticalAlignment::Center);
                 if (tsHost) {
                     uint32_t at = 0;
                     if (header.Children().IndexOf(tsHost, at)) {
                         header.Children().RemoveAt(at);
                         t.tabSearch = winrt::make_weak(tsHost);
                         t.tabSearchAt = at;
-                        tray.Children().Append(tsHost);
+                        right.Children().Append(tsHost);
                     }
                 }
-                tray.HorizontalAlignment(mux::HorizontalAlignment::Right);
+                tray.HorizontalAlignment(mux::HorizontalAlignment::Left);
                 tray.VerticalAlignment(mux::VerticalAlignment::Center);
                 bar.Children().Append(tray);
+                bar.Children().Append(right);
                 paging.Children().Append(bar);
                 t.bar = winrt::make_weak(bar);
             } else {
@@ -2001,6 +2209,7 @@ static void UpdateSidebarButtons() {
             if (auto host = Obj<mux::FrameworkElement>(h)) {
                 auto b = FindIn(host, [](const mux::DependencyObject& d) { return (bool)d.try_as<muxc::Button>(); }).try_as<muxc::Button>();
                 if (b) HideEl(host, (bool)b.Flyout());  // (no flyout: Dia opens the list itself, so keep its button "shown")
+                if (b && b.Flyout()) HookDownloadsOpening(b.Flyout());  // (Dia's own opening moves to ours)
             }
     if (chat)
         for (auto h : Nodes(L"ChatButtonHost"))
@@ -2258,45 +2467,82 @@ static int Pct(const wchar_t* key, int def) {
 
 static bool IsGradient(const muxm::Brush& b) { return b && (b.try_as<muxm::LinearGradientBrush>() || b.try_as<muxm::RadialGradientBrush>()); }
 
-// Dia's soft background layers: borders filled with a gradient, with nothing inside them.
+// Dia's soft background layers: borders with nothing inside them, filled with a gradient, named "...Tint",
+// or lying on top of one of Dia's blurred backdrops (SystemBackdropElement: the frosted sidebar, the
+// New Tab page). The grain goes inside them (as their only child), never next to them: Dia's blur stays
+// exactly as Dia set it up.
 static thread_local std::vector<winrt::weak_ref<muxc::Border>> t_layers;
+static bool IsBackdrop(const mux::DependencyObject& d) {
+    std::wstring t(winrt::get_class_name(d));
+    return t.size() >= 21 && t.compare(t.size() - 21, 21, L"SystemBackdropElement") == 0;
+}
+static bool OnBackdrop(const muxc::Border& b) {
+    auto parent = muxm::VisualTreeHelper::GetParent(b).try_as<muxc::Panel>();
+    if (!parent) return false;
+    for (auto const& c : parent.Children())
+        if (IsBackdrop(c)) return true;
+    return false;
+}
+static bool OurGrain(const mux::UIElement& e) {
+    auto fe = e.try_as<mux::FrameworkElement>();
+    return fe && fe.Name() == L"diatweaksGrain";
+}
 static void FindLayers() {
     static thread_local unsigned long long rev = ~0ull;
     auto now = Engine_TreeRevision();
     if (now == rev) return;
     rev = now;
-    std::vector<InstanceHandle> borders;
+    std::vector<InstanceHandle> borders, backdrops;
     Engine_ForEachNode([&](const NodeRef& n) {
         if (n.type.size() >= 15 && n.type.compare(n.type.size() - 15, 15, L"Controls.Border") == 0) borders.push_back(n.handle);
+        if (n.type.size() >= 21 && n.type.compare(n.type.size() - 21, 21, L"SystemBackdropElement") == 0) backdrops.push_back(n.handle);
     });
     t_layers.clear();
     std::string report;
     for (auto h : borders) {
         auto b = Obj<muxc::Border>(h);
-        if (!b || b.Child() || b.ActualWidth() < 150 || b.ActualHeight() < 150) continue;
+        if (!b || (b.Child() && !OurGrain(b.Child())) || b.ActualWidth() < 150 || b.ActualHeight() < 150) continue;
         bool tint = b.Name().size() > 3 && std::wstring_view(b.Name()).ends_with(L"Tint");
-        if (!IsGradient(b.Background()) && !tint) continue;
+        if (!IsGradient(b.Background()) && !tint && !OnBackdrop(b)) continue;
         t_layers.push_back(winrt::make_weak(b));
         if (report.size() < 6000) report += Chain(b, 6) + "\n";
     }
     if (!report.empty() && !Reported(L"gradient layers")) Report(L"gradient layers", report);
+    // Where Dia's blurred backdrops are, and what lies with them (to know where the grain can go).
+    if (!backdrops.empty() && !Reported(L"backdrops")) {
+        std::string r;
+        for (auto h : backdrops) {
+            auto e = Obj<mux::FrameworkElement>(h);
+            if (!e || r.size() > 6000) continue;
+            r += Chain(e, 7) + "\n";
+            if (auto parent = muxm::VisualTreeHelper::GetParent(e).try_as<muxc::Panel>())
+                for (auto const& c : parent.Children()) r += "    with " + Chain(c, 1) + "\n";
+        }
+        Report(L"backdrops", r);
+    }
 }
 
-// The grain: one 1024 px tile of soft noise, shared, shown over each layer at a few percent.
-static muxm::Imaging::WriteableBitmap GrainBitmap() {
-    static thread_local muxm::Imaging::WriteableBitmap wb{nullptr};
-    if (wb) return wb;
+// The grain: one 1024 px tile of soft noise, its strength in the pixels themselves (no opacity on the
+// element, which can make Windows draw it apart from what's behind).
+static thread_local muxm::Imaging::WriteableBitmap t_grainBitmap{nullptr};
+static thread_local int t_grainPct = -1;
+static muxm::Imaging::WriteableBitmap GrainBitmap(int pct) {
+    if (t_grainBitmap && t_grainPct == pct) return t_grainBitmap;
     const int n = 1024;
-    wb = muxm::Imaging::WriteableBitmap(n, n);
+    auto wb = muxm::Imaging::WriteableBitmap(n, n);
     uint8_t* px = nullptr;
     wb.PixelBuffer().as<::Windows::Storage::Streams::IBufferByteAccess>()->Buffer(&px);
+    uint32_t a = (uint32_t)std::lround(pct * 0.0007 * 255);  // 100 % = 7 % noise: enough to dither, too little to look dirty
+    if (a < 1) a = 1;
     uint32_t x = 0x9E3779B9u;
     for (int i = 0; i < n * n; i++) {
         x ^= x << 13, x ^= x >> 17, x ^= x << 5;  // xorshift
-        uint8_t g = (uint8_t)(x >> 24);
-        px[i * 4 + 0] = g, px[i * 4 + 1] = g, px[i * 4 + 2] = g, px[i * 4 + 3] = 255;
+        uint8_t g = (uint8_t)((x >> 24) * a / 255);  // (premultiplied)
+        px[i * 4 + 0] = g, px[i * 4 + 1] = g, px[i * 4 + 2] = g, px[i * 4 + 3] = (uint8_t)a;
     }
     wb.Invalidate();
+    t_grainBitmap = wb;
+    t_grainPct = pct;
     return wb;
 }
 
@@ -2310,12 +2556,16 @@ static void UpdateGrain() {
     int pct = Engine_TweakOn(L"macLook") ? Pct(L"macGrain", 30) : 0;
     if (pct == 0) {
         for (auto& g : t_grain)
-            if (auto i = g.image.get()) RemoveFromParent(i);
+            if (auto l = g.layer.get(); l && l.Child() && OurGrain(l.Child())) l.Child(nullptr);
         t_grain.clear();
         return;
     }
-    double op = pct * 0.0007;  // 100 % = 7 % noise: enough to dither, too little to look dirty
-    std::erase_if(t_grain, [](const Grained& g) { return !g.layer.get() || !g.image.get(); });
+    auto bmp = GrainBitmap(pct);
+    std::erase_if(t_grain, [](const Grained& g) {
+        auto l = g.layer.get();
+        auto i = g.image.get();
+        return !l || !i || l.Child() != i;  // (gone, or Dia put something of its own in it)
+    });
     for (auto& w : t_layers) {
         auto layer = w.get();
         if (!layer) continue;
@@ -2323,39 +2573,16 @@ static void UpdateGrain() {
         for (auto& g : t_grain)
             if (g.layer.get() == layer) known = &g;
         if (known) {
-            if (auto i = known->image.get(); i && std::abs(i.Opacity() - op) > 0.0001) i.Opacity(op);
+            if (auto i = known->image.get(); i && i.Source() != bmp) i.Source(bmp);
             continue;
         }
-        auto parent = muxm::VisualTreeHelper::GetParent(layer).try_as<muxc::Grid>();  // (a Grid: stacking adds no room)
-        if (!parent) continue;
+        if (layer.Child()) continue;
         muxc::Image img;
         img.Name(L"diatweaksGrain");
-        img.Source(GrainBitmap());
+        img.Source(bmp);
         img.Stretch(muxm::Stretch::UniformToFill);
         img.IsHitTestVisible(false);
-        img.Opacity(op);
-        img.Width(layer.ActualWidth());
-        img.Height(layer.ActualHeight());
-        img.HorizontalAlignment(layer.HorizontalAlignment());
-        img.VerticalAlignment(layer.VerticalAlignment());
-        img.Margin(layer.Margin());
-        muxc::Grid::SetRow(img, muxc::Grid::GetRow(layer));
-        muxc::Grid::SetColumn(img, muxc::Grid::GetColumn(layer));
-        muxc::Grid::SetRowSpan(img, muxc::Grid::GetRowSpan(layer));
-        muxc::Grid::SetColumnSpan(img, muxc::Grid::GetColumnSpan(layer));
-        uint32_t at = 0;
-        parent.Children().IndexOf(layer, at);
-        parent.Children().InsertAt(at + 1, img);  // (right above the gradient, under everything else)
-        // Follow the layer's size (the sidebar can be resized).
-        winrt::weak_ref<muxc::Image> wi = img;
-        layer.SizeChanged([wi](wf::IInspectable const& sender, auto&&) {
-            try {
-                auto i = wi.get();
-                auto l = sender.try_as<mux::FrameworkElement>();
-                if (i && l) i.Width(l.ActualWidth()), i.Height(l.ActualHeight());
-            } catch (...) {
-            }
-        });
+        layer.Child(img);  // (sized by the layer itself, clipped to its rounded corners)
         t_grain.push_back({winrt::make_weak(layer), winrt::make_weak(img)});
     }
 }
@@ -2464,86 +2691,6 @@ static void UpdateMode() {
     }
 }
 
-// The New Tab page: Dia's blurred background behind it bands the same way. While a New Tab page shows,
-// the grain covers the page area of the window too (not the sidebar: its layers have their own).
-struct PageGrain {
-    winrt::weak_ref<muxc::Grid> content;
-    winrt::weak_ref<muxc::Image> img;
-};
-static thread_local std::vector<PageGrain> t_pageGrain;
-
-static bool IsUnder(const mux::DependencyObject& el, const mux::DependencyObject& root) {
-    for (mux::DependencyObject d = el; d; d = muxm::VisualTreeHelper::GetParent(d))
-        if (d == root) return true;
-    return false;
-}
-
-static bool NewTabShowing(const mux::XamlRoot& root) {
-    for (auto h : Nodes(L"CommandBarContainerRoot")) {
-        auto fe = Obj<mux::FrameworkElement>(h);
-        if (!fe || fe.XamlRoot() != root || fe.ActualWidth() <= 0 || !Shown(fe)) continue;
-        for (mux::DependencyObject d = fe; d; d = muxm::VisualTreeHelper::GetParent(d))
-            if (auto x = d.try_as<mux::FrameworkElement>(); x && x.Name() == L"VariantHost") return true;  // (the page's box, not Ctrl+L)
-    }
-    return false;
-}
-
-static void UpdatePageGrain() {
-    int pct = Engine_TweakOn(L"macLook") ? Pct(L"macGrain", 30) : 0;
-    std::erase_if(t_pageGrain, [](const PageGrain& g) { return !g.content.get() || !g.img.get(); });
-    if (pct == 0) {
-        for (auto& g : t_pageGrain)
-            if (auto i = g.img.get()) RemoveFromParent(i);
-        t_pageGrain.clear();
-        return;
-    }
-    for (auto& root : OurRoots()) {
-        auto content = root.Content().try_as<muxc::Grid>();
-        if (!content) {
-            static thread_local bool told = false;
-            if (!told) told = true, Log("mac: New Tab grain: the window's content isn't a grid");
-            continue;
-        }
-        PageGrain* g = nullptr;
-        for (auto& x : t_pageGrain)
-            if (x.content.get() == content) g = &x;
-        if (!g) {
-            muxc::Image img;
-            img.Name(L"diatweaksPageGrain");
-            img.Source(GrainBitmap());
-            img.Stretch(muxm::Stretch::UniformToFill);
-            img.IsHitTestVisible(false);
-            img.HorizontalAlignment(mux::HorizontalAlignment::Left);
-            img.VerticalAlignment(mux::VerticalAlignment::Top);
-            muxc::Grid::SetRowSpan(img, (std::max)(1, (int)content.RowDefinitions().Size()));
-            muxc::Grid::SetColumnSpan(img, (std::max)(1, (int)content.ColumnDefinitions().Size()));
-            content.Children().Append(img);
-            t_pageGrain.push_back({winrt::make_weak(content), winrt::make_weak(img)});
-            g = &t_pageGrain.back();
-        }
-        auto img = g->img.get();
-        bool show = NewTabShowing(root);
-        auto vis = show ? mux::Visibility::Visible : mux::Visibility::Collapsed;
-        if (img.Visibility() != vis) img.Visibility(vis);
-        if (!show) continue;
-        // Right of a docked sidebar (inside this window), to the window's edges.
-        double left = 0;
-        for (auto h : Nodes(L"SidebarBorder"))
-            if (auto sb = Obj<mux::FrameworkElement>(h); sb && sb.XamlRoot() == root && Shown(sb) && IsUnder(sb, content)) {
-                try {
-                    left = (std::max)(left, (double)sb.TransformToVisual(content).TransformPoint({0, 0}).X + sb.ActualWidth());
-                } catch (...) {
-                }
-            }
-        double w = (std::max)(0.0, content.ActualWidth() - left), hgt = content.ActualHeight();
-        if (std::abs(img.Margin().Left - left) > 0.5) img.Margin({left, 0, 0, 0});
-        if (std::abs(img.Width() - w) > 0.5 || std::isnan(img.Width())) img.Width(w);
-        if (std::abs(img.Height() - hgt) > 0.5 || std::isnan(img.Height())) img.Height(hgt);
-        double op = pct * 0.0006;
-        if (std::abs(img.Opacity() - op) > 0.0001) img.Opacity(op);
-    }
-}
-
 // The command bar (New Tab box, Ctrl+L / Ctrl+T, the address from the sidebar) as frosted glass:
 // Windows' acrylic over whatever is behind it, tinted with Dia's own color for the box.
 struct Glassed {
@@ -2599,6 +2746,43 @@ struct FlyoutBlur {
 };
 static thread_local std::vector<FlyoutBlur> t_flyoutBlur;
 
+// When a download finishes Dia opens the list on its own, from its toolbar button (top right, even
+// with ours in the sidebar). Opened from anywhere but our button, it's moved over to ours.
+static thread_local std::set<void*> t_dlHooked;
+static void HookDownloadsOpening(const muxc::Primitives::FlyoutBase& f) {
+    if (!t_dlHooked.insert(winrt::get_abi(f)).second) return;
+    f.Opening([](wf::IInspectable const& sender, auto&&) {
+        try {
+            auto fly = sender.try_as<muxc::Primitives::FlyoutBase>();
+            if (!fly) return;
+            auto target = fly.Target();
+            if (target && target.Name() == L"diatweaksMacDownloads") return;  // (ours: where it should be)
+            auto ours = OurDownloadsButton(target ? target.XamlRoot() : nullptr);
+            if (!ours) return;
+            winrt::weak_ref<muxc::Primitives::FlyoutBase> wf_ = fly;
+            winrt::weak_ref<muxc::Button> wo = ours;
+            ours.DispatcherQueue().TryEnqueue([wf_, wo] {
+                try {
+                    auto fl = wf_.get();
+                    auto b = wo.get();
+                    if (!fl || !b) return;
+                    fl.Hide();
+                    b.DispatcherQueue().TryEnqueue([wf_, wo] {
+                        try {
+                            if (auto fl2 = wf_.get())
+                                if (auto b2 = wo.get()) ShowDownloadsAt(fl2, b2);
+                        } catch (...) {
+                        }
+                    });
+                } catch (...) {
+                }
+            });
+            Log("mac: downloads list opened by Dia: moved to the sidebar button");
+        } catch (...) {
+        }
+    });
+}
+
 static void UpdateDownloadsFlyout() {
     using FB = muxc::Primitives::FlyoutBase;
     if (!MacOn(L"macControls")) {
@@ -2630,6 +2814,7 @@ static void UpdateDownloadsFlyout() {
             x.savedConstrain = LocalValue(f, FB::ShouldConstrainToRootBoundsProperty());
             f.ShouldConstrainToRootBounds(false);
             f.SystemBackdrop(muxm::DesktopAcrylicBackdrop());
+            HookDownloadsOpening(f);
             t_flyoutBlur.push_back(x);
             Log("mac: downloads list set to blur what's behind it");
             return true;
@@ -2770,7 +2955,6 @@ void Mac_Tick() {
         Stage("theme", [] {
             FindLayers();
             UpdateGrain();
-            UpdatePageGrain();
             UpdateTint();
             UpdateMode();
         });
