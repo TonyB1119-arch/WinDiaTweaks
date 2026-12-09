@@ -265,8 +265,8 @@ static uint32_t Mix(uint32_t a, uint32_t b, int pctB) {
 static muxm::Brush Glossy(uint32_t base) {
     try {
         muxm::RadialGradientBrush g;
-        g.Center({0.5, 0.78});
-        g.GradientOrigin({0.5, 0.85});
+        g.Center({0.5f, 0.78f});
+        g.GradientOrigin({0.5f, 0.85f});
         g.RadiusX(0.7);
         g.RadiusY(0.75);
         muxm::GradientStop inner, mid, outer;
