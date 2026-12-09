@@ -1449,7 +1449,7 @@ struct GlassLift {
     muxm::Shadow shadow{nullptr};
     winrt::Windows::Foundation::Numerics::float3 translation{};
 };
-struct Glassed {
+struct GlassButton {
     winrt::weak_ref<mux::FrameworkElement> el;
     double h = -1;
     bool dark = false;
@@ -1457,7 +1457,7 @@ struct Glassed {
 };
 static thread_local std::vector<GlassSaved> t_glassSaved;
 static thread_local std::vector<GlassLift> t_glassLifts;
-static thread_local std::vector<Glassed> t_glassed;
+static thread_local std::vector<GlassButton> t_glassed;
 
 static void GlassSet(const mux::DependencyObject& o, const mux::DependencyProperty& dp, const wf::IInspectable& v) {
     bool saved = false;
@@ -1585,7 +1585,7 @@ static muxc::Button VisibleButton(const wchar_t* name, const mux::XamlRoot& root
 
 static void UpdateGlassButtons() {
     bool on = MacOn(L"macGlassButtons");
-    std::erase_if(t_glassed, [](const Glassed& g) { return !g.el.get(); });
+    std::erase_if(t_glassed, [](const GlassButton& g) { return !g.el.get(); });
     std::erase_if(t_glassSaved, [](const GlassSaved& s) { return !s.obj.get(); });
     std::erase_if(t_glassLifts, [](const GlassLift& l) { return !l.el.get(); });
     if (!on) {
@@ -1663,7 +1663,7 @@ static void UpdateGlassButtons() {
     }
     // Paint the new ones (and repaint on a size or theme change).
     for (auto& w : want) {
-        Glassed* g = nullptr;
+        GlassButton* g = nullptr;
         for (auto& x : t_glassed)
             if (x.el.get() == w.el) g = &x;
         double h = w.el.ActualHeight();
