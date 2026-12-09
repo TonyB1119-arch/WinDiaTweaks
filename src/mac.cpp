@@ -319,6 +319,9 @@ static void Pull(Light& l, double dx, double dy) {
         SetTranslation(dot, tx, ty);
         if (auto g = l.glyph.get()) SetTranslation(g, tx * 0.8f, ty * 0.8f);
         if (auto sh = l.shine.get()) SetTranslation(sh, tx * 0.8f, ty * 0.8f);
+    } catch (winrt::hresult_error const& e) {
+        static bool told = false;
+        if (!told) told = true, Log("mac: window button stretch failed (0x%08lx)", (unsigned long)e.code());
     } catch (...) {
     }
 }
@@ -414,6 +417,45 @@ static void ColorGlyph(const mux::FrameworkElement& g, int which, uint32_t color
     }
 }
 
+// For the log: Windows' drag ("caption") and passthrough areas of the window, and where an element is.
+static void LogRegions(const mux::FrameworkElement& el) {
+    try {
+        auto root = el.XamlRoot();
+        if (!root || !root.ContentIslandEnvironment()) return;
+        double sc = root.RasterizationScale();
+        auto at = el.TransformToVisual(nullptr).TransformPoint({0, 0});
+        Log("mac: window buttons at %.0f,%.0f (px), %.0fx%.0f", at.X * sc, at.Y * sc, el.ActualWidth() * sc, el.ActualHeight() * sc);
+        auto src = winrt::Microsoft::UI::Input::InputNonClientPointerSource::GetForWindowId(root.ContentIslandEnvironment().AppWindowId());
+        using Kind = winrt::Microsoft::UI::Input::NonClientRegionKind;
+        for (auto [k, nm] : {std::pair{Kind::Caption, "caption"}, std::pair{Kind::Passthrough, "passthrough"}})
+            for (auto r : src.GetRegionRects(k)) Log("mac:   %s area %d,%d %dx%d", nm, r.X, r.Y, r.Width, r.Height);
+    } catch (...) {
+    }
+}
+
+// Shows or hides a button's glyph with plain XAML opacity (its own visual kept fully opaque).
+static void ShowGlyph(const mux::FrameworkElement& g, bool show) {
+    try {
+        auto v = winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(g);
+        v.StopAnimation(L"Opacity");
+        v.Opacity(1.0f);
+    } catch (...) {
+    }
+    g.Opacity(show ? 1.0 : 0.0);
+    static int told = 0;
+    if (told < 4) {
+        told++;
+        Log("mac: glyph %s (%.0fx%.0f, in tree: %d)", show ? "shown" : "hidden", g.ActualWidth(), g.ActualHeight(),
+            muxm::VisualTreeHelper::GetParent(g) ? 1 : 0);
+        if (told == 1)
+            for (mux::DependencyObject d = g; d; d = muxm::VisualTreeHelper::GetParent(d))
+                if (auto fe = d.try_as<mux::FrameworkElement>(); fe && fe.Name() == L"diatweaksMacLights") {
+                    LogRegions(fe);
+                    break;
+                }
+    }
+}
+
 // Colors and glyphs for one set of buttons. Each step on its own: one failing can't stop the rest.
 static void PaintLights(Lights& s) {
     bool gray = s.inactive && !s.hover && Engine_TweakValue(L"macLightsInactive") != L"color";
@@ -442,7 +484,7 @@ static void PaintLights(Lights& s) {
             try {
                 ColorGlyph(g, i, pressed ? Dim(l.colors.glyph, 70) : l.colors.glyph);
                 bool show = s.hover || s.drag >= 0;  // (held: the glyphs stay while it's pulled away)
-                if (l.glyphShown != show) l.glyphShown = show, FadeGlyph(g, show);
+                if (l.glyphShown != show) l.glyphShown = show, ShowGlyph(g, show);
             } catch (...) {
             }
         }
@@ -560,6 +602,8 @@ static muxc::StackPanel MakeLights(Lights& s) {
                          if (!btn || !ls || !e.GetCurrentPoint(btn).Properties().IsLeftButtonPressed()) return;
                          ls->drag = i;
                          ls->l[i].dragging = true;
+                         static int toldPress = 0;
+                         if (toldPress < 3) toldPress++, Log("mac: window button %d pressed", i);
                          ls->l[i].eventAt = GetTickCount64();
                          btn.CapturePointer(e.Pointer());
                      })),
@@ -571,6 +615,8 @@ static muxc::StackPanel MakeLights(Lights& s) {
                          if (!btn || !ls || !ls->l[i].dragging) return;
                          auto at = e.GetCurrentPoint(btn).Position();
                          Pull(ls->l[i], at.X - kLight / 2, at.Y - kLight / 2);
+                         static int toldPull = 0;
+                         if (toldPull < 3) toldPull++, Log("mac: window button %d pulled to %.0f,%.0f", i, at.X, at.Y);
                      })),
                      true);
         auto letGo = winrt::box_value(mux::Input::PointerEventHandler([i](wf::IInspectable const& sender, auto&&) {
@@ -579,6 +625,8 @@ static muxc::StackPanel MakeLights(Lights& s) {
             ls->l[i].dragging = false;
             ls->drag = -1;
             LetGo(ls->l[i]);
+            static int toldGo = 0;
+            if (toldGo < 3) toldGo++, Log("mac: window button %d let go", i);
             PaintLights(*ls);
         }));
         b.AddHandler(mux::UIElement::PointerReleasedEvent(), letGo, true);
