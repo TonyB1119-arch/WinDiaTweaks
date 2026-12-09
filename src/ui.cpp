@@ -1567,7 +1567,9 @@ static mux::FrameworkElement BuildMacPage(NavHook& hook) {
     stack.Children().Append(Section(
         L"Theme", {ModeRow(), ThemeColorsRow(),
                    SliderRow(L"macThemeIntensity", L"Intensity", L"How strongly the theme colors show.", 60),
-                   SliderRow(L"macGrain", L"Grain", L"A fine grain over Dia's gradients: stops color banding. 0 is off.", 30), AccentRow()}));
+                   SliderRow(L"macGrain", L"Grain", L"A fine grain over Dia's gradients: stops color banding. 0 is off.", 30),
+                   SliderRow(L"macSidebarGlass", L"Sidebar tint", L"How much color covers the sidebar's blur. Lower is clearer glass; 100 is Dia's own.", 100),
+                   AccentRow()}));
     stack.Children().Append(Section(L"Window", rows({L"macTrafficLights", L"macLightsInactive"})));
     stack.Children().Append(Section(L"Toolbar", rows({L"macNavIcons", L"macChatIcon", L"macDownloadsInSidebar", L"macChatInSidebar", L"macSidebarButtonsBottom"})));
     stack.Children().Append(Section(L"Address bar", rows({L"macSidebarAddress", L"macCenterCommandBar", L"hideToolbar"})));

@@ -42,6 +42,7 @@
 #include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.Provider.h>
 #include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
+#include <winrt/Microsoft.UI.Xaml.Media.Animation.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.UI.Text.h>
 
@@ -208,6 +209,7 @@ struct Light {
     LightColors colors;
     bool glyphShown = false;
     bool dragging = false;  // pressed, and the pointer is pulling it (it stretches after the pointer)
+    ULONGLONG eventAt = 0;  // when the button's own pointer events last saw a press (0: never)
 };
 
 struct Lights {
@@ -220,6 +222,11 @@ struct Lights {
     int hovered = -1;  // which button the pointer is on (it springs up a little)
     bool polled = false;  // the hover came from the tick's own pointer check (so that check also ends it)
     int drag = -1;        // the button being held and pulled
+    int pollDrag = -1;    // a press seen only by the pointer check (Windows kept the events from the buttons)
+    ULONGLONG pollAt = 0;
+    bool wasDown = false;
+    winrt::Windows::Graphics::RectInt32 pass{};  // the area handed back from Windows' window dragging
+    bool passSet = false;
     bool confirmed = false;  // seen on screen, inside the window: only then do Windows' buttons hide
     int age = 0;             // ticks since added (the report is written once they've settled)
     Light l[3];
@@ -335,13 +342,17 @@ static void LetGo(Light& l) {
 // Fades a button's glyph in or out (its own visual, so the XAML opacity stays put).
 static void FadeGlyph(const mux::UIElement& el, bool show) {
     try {
-        auto v = winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(el);
-        auto c = v.Compositor();
-        auto a = c.CreateScalarKeyFrameAnimation();
-        a.InsertKeyFrame(1.0f, show ? 1.0f : 0.0f);
-        a.Duration(std::chrono::milliseconds(show ? 110 : 160));
-        v.StartAnimation(L"Opacity", a);
+        namespace anim = winrt::Microsoft::UI::Xaml::Media::Animation;
+        anim::DoubleAnimation a;
+        a.To(wf::IReference<double>(show ? 1.0 : 0.0));
+        a.Duration(mux::DurationHelper::FromTimeSpan(std::chrono::milliseconds(show ? 110 : 160)));
+        anim::Storyboard sb;
+        anim::Storyboard::SetTarget(a, el);
+        anim::Storyboard::SetTargetProperty(a, L"Opacity");
+        sb.Children().Append(a);
+        sb.Begin();
     } catch (...) {
+        el.Opacity(show ? 1.0 : 0.0);  // (no fade, but there)
     }
 }
 
@@ -520,10 +531,7 @@ static muxc::StackPanel MakeLights(Lights& s) {
             ColorGlyph(glyph, i, colors[i]->glyph);
             g.Children().Append(glyph);
             winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview::SetIsTranslationEnabled(glyph, true);
-            try {
-                winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(glyph).Opacity(0);
-            } catch (...) {
-            }
+            glyph.Opacity(0);
             s.l[i].glyph = winrt::make_weak(glyph);
         } else {
             Log("mac: window button glyph couldn't be drawn");
@@ -552,6 +560,7 @@ static muxc::StackPanel MakeLights(Lights& s) {
                          if (!btn || !ls || !e.GetCurrentPoint(btn).Properties().IsLeftButtonPressed()) return;
                          ls->drag = i;
                          ls->l[i].dragging = true;
+                         ls->l[i].eventAt = GetTickCount64();
                          btn.CapturePointer(e.Pointer());
                      })),
                      true);
@@ -611,26 +620,144 @@ static muxc::StackPanel MakeLights(Lights& s) {
     return p;
 }
 
-// Where the pointer is, checked on each tick: which button it's over (-1: off the row, -2: in a gap). Windows can keep the
-// pointer's events from the sidebar's top strip (it can be the window's drag area), so this is what
-// makes the glyphs and the springs show up regardless.
-static int PointerOnLights(Lights& s) {
+// Where the pointer is, relative to the buttons' row (false: can't tell).
+static bool PointerAtLights(Lights& s, double& x, double& y, bool& onTop) {
     auto p = s.panel.get();
-    if (!p || !p.XamlRoot() || !Shown(p)) return -1;
+    if (!p || !p.XamlRoot() || !Shown(p)) return false;
     HWND top = TopOf(p);
     POINT pt;
-    if (!top || !GetCursorPos(&pt) || !ScreenToClient(top, &pt)) return -1;
+    if (!top || !GetCursorPos(&pt)) return false;
+    HWND under = WindowFromPoint(pt);  // (Dia's window, not another one over it)
+    onTop = under && GetAncestor(under, GA_ROOT) == top;
+    if (!ScreenToClient(top, &pt)) return false;
     double scale = p.XamlRoot().RasterizationScale();
     if (scale <= 0) scale = 1;
     auto at = p.TransformToVisual(nullptr).TransformPoint({0, 0});
-    double x = pt.x / scale - at.X, y = pt.y / scale - at.Y;
+    x = pt.x / scale - at.X, y = pt.y / scale - at.Y;
+    return true;
+}
+
+// Which button the pointer is over (-1: off the row, -2: in a gap between two).
+static int PointerOnLights(Lights& s, double x, double y) {
     const double pad = 3;  // (a little slack around the row, as on macOS)
     if (y < -pad || y > kLight + pad || x < -pad || x > kLightsW + pad) return -1;
-    for (int i = 0; i < 3; i++) {  // (a gap between two buttons is the row, but no button: -2)
+    for (int i = 0; i < 3; i++) {
         double left = i * (kLight + kLightGap);
         if (x >= left - 1 && x <= left + kLight + 1) return i;
     }
     return -2;
+}
+
+// The pointer, watched directly (about 60 times a second): Windows can keep the pointer's events from
+// the sidebar's top strip (the window's drag area), so hover, press, pull and click all work from here
+// too. When the buttons' own events do arrive, they lead and this steps aside.
+static void PollLights(Lights& s) {
+    double x = 0, y = 0;
+    bool onTop = false;
+    if (!PointerAtLights(s, x, y, onTop)) return;
+    int at = onTop || s.pollDrag >= 0 ? PointerOnLights(s, x, y) : -1;
+    bool down = (GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON) & 0x8000) != 0;
+    // Press and pull.
+    if (s.pollDrag < 0 && down && !s.wasDown && at >= 0 && s.drag < 0) {
+        s.pollDrag = at;
+        s.pollAt = GetTickCount64();
+        s.drag = at;
+        if (auto b = s.l[at].button.get()) JellyPress(b);
+        PaintLights(s);
+    }
+    if (s.pollDrag >= 0) {
+        int i = s.pollDrag;
+        auto& l = s.l[i];
+        auto b = l.button.get();
+        if (l.eventAt >= s.pollAt) {
+            s.pollDrag = -1;  // (the button's own events have it)
+        } else if (down) {
+            Pull(l, x - (i * (kLight + kLightGap) + kLight / 2), y - kLight / 2);
+        } else {
+            bool over = at == i;
+            s.pollDrag = -1;
+            s.drag = -1;
+            LetGo(l);
+            if (b) JellyRelease(b, over);
+            if (over && b) WindowCommand(b, i);  // (let go on the button: a click, as on macOS)
+            PaintLights(s);
+        }
+    }
+    s.wasDown = down;
+    // Hover.
+    if (s.drag >= 0) return;
+    if (at >= 0 && (!s.hover || s.hovered != at)) s.polled = true, HoverLight(s, at);
+    else if (at == -2 && !s.hover) s.polled = true, s.hover = true, PaintLights(s);
+    else if (at == -1 && s.polled) s.polled = false, HoverLight(s, -1);
+}
+
+// Hands the buttons' area back from Windows' window dragging (a "passthrough" area), so the pointer's
+// events reach them. Kept next to the areas Dia sets itself; put back if Dia replaces them.
+static void PassThroughLights(Lights& s, bool remove) {
+    try {
+        auto p = s.panel.get();
+        mux::XamlRoot root{nullptr};
+        if (p) root = p.XamlRoot();
+        if (!root)
+            if (auto h = s.header.get()) root = h.XamlRoot();
+        if (!root) return;
+        auto env = root.ContentIslandEnvironment();
+        if (!env) return;
+        auto src = winrt::Microsoft::UI::Input::InputNonClientPointerSource::GetForWindowId(env.AppWindowId());
+        using Kind = winrt::Microsoft::UI::Input::NonClientRegionKind;
+        auto now = src.GetRegionRects(Kind::Passthrough);
+        std::vector<winrt::Windows::Graphics::RectInt32> rects(now.begin(), now.end());
+        auto same = [](const winrt::Windows::Graphics::RectInt32& a, const winrt::Windows::Graphics::RectInt32& b) {
+            return a.X == b.X && a.Y == b.Y && a.Width == b.Width && a.Height == b.Height;
+        };
+        winrt::Windows::Graphics::RectInt32 want{};
+        bool have = false;
+        if (!remove && p && Shown(p)) {
+            double scale = root.RasterizationScale();
+            if (scale <= 0) scale = 1;
+            auto at = p.TransformToVisual(nullptr).TransformPoint({0, 0});
+            const double pad = 4;
+            want = {(int32_t)std::floor((at.X - pad) * scale), (int32_t)std::floor((at.Y - pad) * scale),
+                    (int32_t)std::ceil((kLightsW + 2 * pad) * scale), (int32_t)std::ceil((kLight + 2 * pad) * scale)};
+            have = want.Width > 0 && want.Height > 0;
+        }
+        bool present = false;
+        for (auto& r : rects)
+            if (have && same(r, want)) present = true;
+        if (present && (!s.passSet || same(s.pass, want))) {
+            s.pass = want, s.passSet = true;
+            return;
+        }
+        if (s.passSet) std::erase_if(rects, [&](const auto& r) { return same(r, s.pass); });
+        if (have && !present) rects.push_back(want);
+        src.SetRegionRects(Kind::Passthrough, rects);
+        s.pass = want;
+        s.passSet = have;
+    } catch (...) {
+    }
+}
+
+// The pointer check runs on its own quick timer (the tick is too slow to follow a drag smoothly).
+static thread_local winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer t_lightsTimer{nullptr};
+static void EnsureLightsTimer() {
+    if (t_lightsTimer) return;
+    try {
+        auto q = winrt::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread();
+        if (!q) return;
+        t_lightsTimer = q.CreateTimer();
+        t_lightsTimer.Interval(std::chrono::milliseconds(16));
+        t_lightsTimer.Tick([](auto&&, auto&&) {
+            if (!MacOn(L"macTrafficLights")) return;
+            for (auto& s : t_lights) {
+                try {
+                    PollLights(s);
+                } catch (...) {
+                }
+            }
+        });
+        t_lightsTimer.Start();
+    } catch (...) {
+    }
 }
 
 static std::string U8(const std::wstring& w) {
@@ -659,7 +786,10 @@ static std::string Chain(const mux::DependencyObject& from, int levels) {
     return out;
 }
 
+static void PassThroughLights(Lights& s, bool remove);
+
 static void RemoveLights(Lights& s) {
+    PassThroughLights(s, true);
     try {
         if (auto host = s.host.get())
             if (auto parent = muxm::VisualTreeHelper::GetParent(host).try_as<muxc::Panel>()) {
@@ -752,6 +882,7 @@ static void UpdateLights() {
         t_lights.clear();
         return;
     }
+    EnsureLightsTimer();
     HWND fg = GetForegroundWindow();
     HWND fgRoot = fg ? GetAncestor(fg, GA_ROOTOWNER) : nullptr;
     for (auto h : Nodes(L"WindowDragHeader")) {
@@ -795,13 +926,8 @@ static void UpdateLights() {
             PaintLights(*s);
         }
         // The pointer, checked here too: starts the hover if the events didn't, ends the hovers it started.
-        if (s->drag < 0) try {
-            int at = PointerOnLights(*s);
-            if (at >= 0 && (!s->hover || s->hovered != at)) s->polled = true, HoverLight(*s, at);
-            else if (at == -2 && !s->hover) s->polled = true, s->hover = true, PaintLights(*s);
-            else if (at == -1 && s->polled) s->polled = false, HoverLight(*s, -1);
-        } catch (...) {
-        }
+        PollLights(*s);
+        PassThroughLights(*s, false);
     }
     // Headers that went away (window closed), or buttons Dia threw out with a rebuilt header.
     for (auto it = t_lights.begin(); it != t_lights.end();) {
@@ -2588,6 +2714,58 @@ static void UpdateGrain() {
     }
 }
 
+// The sidebar's glass: how much of Dia's tint covers its blur (Settings > macOS Look > Sidebar tint).
+// 100 is Dia's own; lower lets more of the blurred desktop or page through.
+static thread_local std::vector<std::pair<winrt::weak_ref<muxc::Border>, wf::IInspectable>> t_glassTint;
+static void UpdateSidebarGlass() {
+    int pct = Engine_TweakOn(L"macLook") ? Pct(L"macSidebarGlass", 100) : 100;
+    std::erase_if(t_glassTint, [](const auto& x) { return !x.first.get(); });
+    if (pct >= 100) {
+        for (auto& [w, saved] : t_glassTint)
+            if (auto l = w.get()) PutBack(l, mux::UIElement::OpacityProperty(), saved);
+        t_glassTint.clear();
+        return;
+    }
+    double op = pct / 100.0;
+    for (auto& w : t_layers) {
+        auto l = w.get();
+        if (!l) continue;
+        std::wstring name(l.Name());
+        if (name.find(L"Sidebar") == std::wstring::npos || !name.ends_with(L"Tint") || !OnBackdrop(l)) continue;
+        bool known = false;
+        for (auto& [k, saved] : t_glassTint)
+            if (k.get() == l) known = true;
+        if (!known) t_glassTint.push_back({winrt::make_weak(l), LocalValue(l, mux::UIElement::OpacityProperty())});
+        if (std::abs(l.Opacity() - op) > 0.001) l.Opacity(op);
+    }
+}
+
+// Tab search from the bar at the bottom of the sidebar: Dia opens its list below the button, which
+// there is off the bottom of the window. Moved up so it sits just above the button instead.
+static void UpdateTabSearchPlacement() {
+    if (!MacOn(L"macSidebarButtonsBottom")) return;
+    for (auto h : Nodes(L"diatweaksMacTrayRight")) {
+        auto right = Obj<mux::FrameworkElement>(h);
+        if (!right || !right.XamlRoot() || !Shown(right)) continue;
+        auto btn = Named(right, L"OverflowButton");
+        if (!btn) continue;
+        auto pops = muxm::VisualTreeHelper::GetOpenPopupsForXamlRoot(right.XamlRoot());
+        for (auto const& pop : pops) {
+            auto child = pop.Child().try_as<mux::FrameworkElement>();
+            if (!child || child.ActualHeight() <= 0) continue;
+            bool tabSearch = (bool)FindIn(child, [](const mux::DependencyObject& d) {
+                auto fe = d.try_as<mux::FrameworkElement>();
+                return fe && fe.Name() == L"SearchBox";
+            });
+            if (!tabSearch) continue;
+            auto rel = child.TransformToVisual(btn).TransformPoint({0, 0});
+            double want = -child.ActualHeight() - 6;  // (its bottom 6 px above the button)
+            double delta = rel.Y - want;
+            if (std::abs(delta) > 1) pop.VerticalOffset(pop.VerticalOffset() - delta);
+        }
+    }
+}
+
 // Theme colors: a soft diagonal gradient through up to three colors, over Dia's "...Tint" layers.
 struct Tinted {
     winrt::weak_ref<muxc::Border> layer;
@@ -2917,7 +3095,8 @@ static void Stage(const char* name, F&& fn) {
 void Mac_Tick() {
     static thread_local int tick = 0;
     tick++;
-    Stage("window buttons", [] { UpdateLights(); });  // every tick: follows window focus and the sidebar promptly
+    Stage("window buttons", [] { UpdateLights(); });
+    Stage("tab search place", [] { UpdateTabSearchPlacement(); });  // every tick: follows window focus and the sidebar promptly
     if (tick % 2 == 0) Stage("popups", [] { UpdatePopups(); });
     if (tick % 5 == 0) Stage("downloads blur", [] { UpdateDownloadsFlyout(); });
     if (tick % 3 == 0) {
@@ -2953,6 +3132,7 @@ void Mac_Tick() {
     if (tick % 4 == 0) {
         Stage("sidebar buttons", [] { UpdateSidebarButtons(); });
         Stage("address row", [] { UpdateAddressRows(); });
+        Stage("sidebar glass", [] { UpdateSidebarGlass(); });
         Stage("theme", [] {
             FindLayers();
             UpdateGrain();
