@@ -1547,10 +1547,28 @@ static mux::DependencyObject ButtonChrome(const muxc::Button& b) {
     return b;
 }
 
-static void PaintGlass(const mux::DependencyObject& chrome, double h, bool dark, int part, bool frosted) {
+// A top-to-bottom gradient (the glass's sheen and its rim).
+static muxm::Brush GlassGrad(uint32_t top, uint32_t bottom) {
+    muxm::LinearGradientBrush g;
+    g.StartPoint({0.5, 0});
+    g.EndPoint({0.5, 1});
+    muxm::GradientStop a, b;
+    a.Color(Argb(top));
+    a.Offset(0);
+    b.Color(Argb(bottom));
+    b.Offset(1);
+    g.GradientStops().Append(a);
+    g.GradientStops().Append(b);
+    return g;
+}
+// Like Safari's buttons: a soft sheen (lighter at the top) inside a rim that's bright along the top and
+// darker along the bottom, a little thicker there, so the button looks lifted off what's behind it.
+static muxm::Brush GlassFill(bool dark) { return dark ? GlassGrad(0x3DFFFFFF, 0x1FFFFFFF) : GlassGrad(0xFFFFFFFF, 0xF2F6F6F6); }
+static muxm::Brush GlassRim(bool dark) { return dark ? GlassGrad(0x6BFFFFFF, 0x47000000) : GlassGrad(0x12000000, 0x3D000000); }
+
+static void PaintGlass(const mux::DependencyObject& chrome, double r, bool dark, int part, bool frosted) {
     ChromeDps c;
     if (!ChromeOf(chrome, c)) return;
-    double r = h / 2;
     muxm::Brush fill{nullptr};
     if (frosted) {
         muxm::AcrylicBrush a;
@@ -1560,13 +1578,13 @@ static void PaintGlass(const mux::DependencyObject& chrome, double h, bool dark,
         a.FallbackColor(dark ? Color{255, 40, 40, 42} : Color{255, 246, 246, 246});
         fill = a;
     } else {
-        fill = Solid(dark ? 0x1CFFFFFF : 0xCCFFFFFF);  // (dark: faint glass; light: frosted white)
+        fill = GlassFill(dark);
     }
     GlassSet(chrome, c.bg, fill);
-    GlassSet(chrome, c.brush, Solid(dark ? 0x2EFFFFFF : 0x17000000));
-    mux::Thickness t{1, 1, 1, 1};
+    GlassSet(chrome, c.brush, GlassRim(dark));
+    mux::Thickness t{1, 1, 1, 1.5};
     mux::CornerRadius cr{r, r, r, r};
-    if (part == 1) t = {1, 1, 0, 1}, cr = {r, 0, 0, r};
+    if (part == 1) t = {1, 1, 0, 1.5}, cr = {r, 0, 0, r};
     if (part == 2) cr = {0, r, r, 0};  // (its left edge is the hairline between the two)
     GlassSet(chrome, c.thick, winrt::box_value(t));
     GlassSet(chrome, c.radius, winrt::box_value(cr));
@@ -1680,8 +1698,24 @@ static void UpdateGlassButtons() {
                 });
                 if (!chrome) continue;
             }
-            PaintGlass(chrome, h, dark, w.part, w.frosted);
-            if (MacOn(L"macShadows")) GlassLiftUp(w.el, w.z);
+            // Icon buttons become true circles (32 px, like Safari's); wider ones (a label, the back /
+            // forward pair) keep their width and become 32 px tall pills. The address field keeps its size.
+            double r = h / 2;
+            if (!w.frosted) {
+                const double side = 32;
+                bool icon = w.part == 0 && w.el.ActualWidth() <= w.el.ActualHeight() * 1.4;
+                GlassSet(w.el, mux::FrameworkElement::MinHeightProperty(), winrt::box_value(0.0));
+                GlassSet(w.el, mux::FrameworkElement::HeightProperty(), winrt::box_value(side));
+                if (icon) {
+                    GlassSet(w.el, mux::FrameworkElement::MinWidthProperty(), winrt::box_value(0.0));
+                    GlassSet(w.el, mux::FrameworkElement::WidthProperty(), winrt::box_value(side));
+                } else if (w.el.ActualWidth() < side + 4) {
+                    GlassSet(w.el, mux::FrameworkElement::WidthProperty(), winrt::box_value(side + 4));
+                }
+                r = side / 2;
+            }
+            PaintGlass(chrome, r, dark, w.part, w.frosted);
+            GlassDrop(w.el);  // (no square shadow box behind a round button: the rim does the lifting)
         } catch (winrt::hresult_error const& e) {
             static int told = 0;
             if (told++ < 3) Log("mac: glass couldn't be applied to %s (0x%08lx)", U8(std::wstring(w.el.Name())).c_str(), (unsigned long)e.code());
@@ -1713,13 +1747,25 @@ static void UpdateTabOutline() {
         for (auto& w : t_tabOutlined)
             if (w.get() == t) known = true;
         if (known) continue;
-        ChromeDps c;
-        if (!ChromeOf(t, c)) continue;
         auto fe = t.try_as<mux::FrameworkElement>();
         bool dark = fe && fe.ActualTheme() == mux::ElementTheme::Dark;
         try {
-            GlassSet(t, c.brush, Solid(dark ? 0x2EFFFFFF : 0x17000000));
-            GlassSet(t, c.thick, winrt::box_value(mux::Thickness{1, 1, 1, 1}));
+            ChromeDps c;
+            if (ChromeOf(t, c)) {  // the buttons' rim (Dia's own fill stays: it marks which tab is selected)
+                GlassSet(t, c.brush, GlassRim(dark));
+                GlassSet(t, c.thick, winrt::box_value(mux::Thickness{1, 1, 1, 1.5}));
+                double r = (std::max)(10.0, fe ? (std::min)(12.0, fe.ActualHeight() / 3) : 10.0);
+                GlassSet(t, c.radius, winrt::box_value(mux::CornerRadius{r, r, r, r}));
+            } else if (auto rc = t.try_as<muxsh::Rectangle>()) {  // (drawn as a rectangle shape)
+                GlassSet(rc, muxsh::Shape::StrokeProperty(), GlassRim(dark));
+                GlassSet(rc, muxsh::Shape::StrokeThicknessProperty(), winrt::box_value(1.0));
+                GlassSet(rc, muxsh::Rectangle::RadiusXProperty(), winrt::box_value(10.0));
+                GlassSet(rc, muxsh::Rectangle::RadiusYProperty(), winrt::box_value(10.0));
+            } else {
+                static bool told = false;
+                if (!told) told = true, Log("mac: selected tab is drawn by a %s (no glass for it yet)", U8(std::wstring(winrt::get_class_name(t))).c_str());
+                continue;
+            }
         } catch (...) {
             continue;
         }
