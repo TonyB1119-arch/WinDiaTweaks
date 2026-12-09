@@ -206,6 +206,10 @@ struct Light {
     winrt::weak_ref<muxc::Border> dot;  // a 12 px round border (the same kind of element Dia draws its own buttons with)
     winrt::weak_ref<mux::FrameworkElement> glyph;  // ×, − or the full-screen triangles (shown while the pointer is over the row)
     winrt::weak_ref<muxc::Border> shine;
+    muxm::CompositeTransform xf{nullptr};                // the pull, drawn with plain XAML transforms
+    muxm::TranslateTransform gxf{nullptr}, sxf{nullptr};
+    float st = 1, stV = 0, tx = 0, txV = 0, ty = 0, tyV = 0, angle = 0;
+    bool springing = false;
     LightColors colors;
     bool glyphShown = false;
     bool dragging = false;  // pressed, and the pointer is pulling it (it stretches after the pointer)
@@ -283,62 +287,108 @@ static void JellyRelease(const mux::UIElement& el, bool over) {
 }
 
 // The pull: the color stretches toward the pointer (longer along the pull, thinner across it, its middle
-// following part of the way); the glyph and the highlight ride along without stretching.
-static winrt::Microsoft::UI::Composition::Visual VisualOf(const mux::UIElement& el) {
-    return winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(el);
+// following part of the way); the glyph and the highlight ride along without stretching. Drawn with
+// plain XAML render transforms, and sprung back home frame by frame (a small spring simulation).
+static void ApplyPull(Light& l) {
+    auto dot = l.dot.get();
+    if (!dot) return;
+    if (!l.xf) {
+        l.xf = muxm::CompositeTransform();
+        l.xf.CenterX(kLight / 2);
+        l.xf.CenterY(kLight / 2);
+        dot.RenderTransform(l.xf);
+    }
+    float thin = 1.0f / std::sqrt((std::max)(l.st, 0.3f));  // (keeps its size: thinner as it gets longer)
+    l.xf.ScaleX(l.st);
+    l.xf.ScaleY(thin);
+    l.xf.Rotation(l.angle);
+    l.xf.TranslateX(l.tx);
+    l.xf.TranslateY(l.ty);
+    auto ride = [&](const mux::UIElement& e, muxm::TranslateTransform& t) {
+        if (!e) return;
+        if (!t) {
+            t = muxm::TranslateTransform();
+            e.RenderTransform(t);
+        }
+        t.X(l.tx * 0.8);
+        t.Y(l.ty * 0.8);
+    };
+    if (auto g = l.glyph.get()) ride(g, l.gxf);
+    if (auto sh = l.shine.get()) ride(sh, l.sxf);
 }
-static void SetTranslation(const mux::UIElement& el, float x, float y) {
-    auto v = VisualOf(el);
-    v.StopAnimation(L"Translation");
-    v.Properties().InsertVector3(L"Translation", {x, y, 0});
-}
-static void SpringTranslationHome(const mux::UIElement& el, float damping, int periodMs) {
-    auto v = VisualOf(el);
-    auto a = v.Compositor().CreateSpringVector3Animation();
-    a.FinalValue(wf::IReference<winrt::Windows::Foundation::Numerics::float3>(winrt::Windows::Foundation::Numerics::float3{0, 0, 0}));
-    a.DampingRatio(damping);
-    a.Period(std::chrono::milliseconds(periodMs));
-    v.StartAnimation(L"Translation", a);
-}
+
 static void Pull(Light& l, double dx, double dy) {
     try {
-        auto dot = l.dot.get();
-        if (!dot) return;
         double len = std::hypot(dx, dy);
         if (len < 0.5) return;
         double pull = (std::min)(len, 46.0);
-        float stretch = (float)(1 + 0.022 * pull);          // up to about twice as long
-        float thin = 1.0f / std::sqrt(stretch);             // (keeps its size: thinner as it gets longer)
         double move = (std::min)(pull * 0.32, 11.0);
-        float tx = (float)(dx / len * move), ty = (float)(dy / len * move);
-        auto v = VisualOf(dot);
-        v.CenterPoint({(float)kLight / 2, (float)kLight / 2, 0});
-        v.StopAnimation(L"Scale");
-        v.RotationAngleInDegrees((float)(std::atan2(dy, dx) * 180.0 / 3.14159265358979));
-        v.Scale({stretch, thin, 1.0f});
-        SetTranslation(dot, tx, ty);
-        if (auto g = l.glyph.get()) SetTranslation(g, tx * 0.8f, ty * 0.8f);
-        if (auto sh = l.shine.get()) SetTranslation(sh, tx * 0.8f, ty * 0.8f);
+        l.springing = false;
+        l.st = (float)(1 + 0.022 * pull);  // up to about twice as long
+        l.tx = (float)(dx / len * move);
+        l.ty = (float)(dy / len * move);
+        l.angle = (float)(std::atan2(dy, dx) * 180.0 / 3.14159265358979);
+        l.stV = l.txV = l.tyV = 0;
+        ApplyPull(l);
     } catch (winrt::hresult_error const& e) {
         static bool told = false;
         if (!told) told = true, Log("mac: window button stretch failed (0x%08lx)", (unsigned long)e.code());
     } catch (...) {
     }
 }
-static void LetGo(Light& l) {
-    try {
-        if (auto dot = l.dot.get()) {
-            auto v = VisualOf(dot);
-            auto a = v.Compositor().CreateSpringVector3Animation();
-            a.FinalValue(wf::IReference<winrt::Windows::Foundation::Numerics::float3>(winrt::Windows::Foundation::Numerics::float3{1, 1, 1}));
-            a.DampingRatio(0.22f);
-            a.Period(std::chrono::milliseconds(75));
-            v.StartAnimation(L"Scale", a);
-            SpringTranslationHome(dot, 0.3f, 70);
+
+// Letting go: a damped spring takes it home, overshooting a little so it wobbles like jelly.
+static thread_local winrt::event_token t_springToken{};
+static thread_local bool t_springOn = false;
+static thread_local std::chrono::steady_clock::time_point t_springLast{};
+static void StepSprings(double dt) {
+    const double w = 2 * 3.14159265358979 / 0.085, k = w * w, c = 2 * 0.22 * w;
+    bool any = false;
+    for (auto& s : t_lights)
+        for (auto& l : s.l) {
+            if (!l.springing) continue;
+            for (double t = 0; t < dt; t += 0.002) {
+                float h = (float)(std::min)(0.002, dt - t);
+                auto step = [&](float& x, float& v, float target) {
+                    v += (float)((-k * (x - target) - c * v) * h);
+                    x += v * h;
+                };
+                step(l.st, l.stV, 1.0f);
+                step(l.tx, l.txV, 0.0f);
+                step(l.ty, l.tyV, 0.0f);
+            }
+            if (std::abs(l.st - 1) < 0.002f && std::abs(l.tx) < 0.05f && std::abs(l.ty) < 0.05f && std::abs(l.stV) < 0.05f &&
+                std::abs(l.txV) < 0.5f && std::abs(l.tyV) < 0.5f) {
+                l.st = 1, l.tx = l.ty = 0, l.stV = l.txV = l.tyV = 0;
+                l.springing = false;
+            }
+            try {
+                ApplyPull(l);
+            } catch (...) {
+                l.springing = false;
+            }
+            any = any || l.springing;
         }
-        if (auto g = l.glyph.get()) SpringTranslationHome(g, 0.3f, 70);
-        if (auto sh = l.shine.get()) SpringTranslationHome(sh, 0.3f, 70);
+    if (!any && t_springOn) {
+        muxm::CompositionTarget::Rendering(t_springToken);
+        t_springOn = false;
+    }
+}
+static void LetGo(Light& l) {
+    l.springing = true;
+    if (t_springOn) return;
+    try {
+        t_springLast = std::chrono::steady_clock::now();
+        t_springToken = muxm::CompositionTarget::Rendering([](auto&&, auto&&) {
+            auto now = std::chrono::steady_clock::now();
+            double dt = (std::min)(std::chrono::duration<double>(now - t_springLast).count(), 0.05);
+            t_springLast = now;
+            StepSprings(dt);
+        });
+        t_springOn = true;
     } catch (...) {
+        l.st = 1, l.tx = l.ty = 0, l.springing = false;
+        ApplyPull(l);
     }
 }
 
@@ -398,22 +448,45 @@ static muxm::Brush Shine() {
     return g;
 }
 
-// The glyphs as shapes (drawn, not a font): ×, − and the two corner triangles of "full screen".
+// The glyphs as shapes built in code (no font, no XAML text): ×, − and the two corner triangles of
+// "full screen", in a 14 px canvas.
 static mux::FrameworkElement LightGlyph(int which) {
-    const wchar_t* data[3] = {L"M4.9,4.9 L9.1,9.1 M9.1,4.9 L4.9,9.1", L"M4.3,7 L9.7,7",
-                              L"M4.3,4.3 L8.5,4.3 L4.3,8.5 Z M9.7,9.7 L5.5,9.7 L9.7,5.5 Z"};
-    std::wstring x = L"<Path xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Width='14' Height='14' "
-                     L"Stretch='None' IsHitTestVisible='False' StrokeStartLineCap='Round' StrokeEndLineCap='Round' "
-                     L"StrokeLineJoin='Round' Data='";
-    x += data[which];
-    x += which == 2 ? L"' StrokeThickness='0.6'/>" : L"' StrokeThickness='1.45'/>";
-    return LoadXaml(x.c_str()).try_as<mux::FrameworkElement>();
+    muxc::Canvas c;
+    c.Name(L"diatweaksMacGlyph");
+    c.Width(kLight);
+    c.Height(kLight);
+    c.IsHitTestVisible(false);
+    const double k = kLight / 14.0;
+    auto line = [&](double x1, double y1, double x2, double y2) {
+        muxsh::Line ln;
+        ln.X1(x1 * k), ln.Y1(y1 * k), ln.X2(x2 * k), ln.Y2(y2 * k);
+        ln.StrokeThickness(1.45);
+        ln.StrokeStartLineCap(muxm::PenLineCap::Round);
+        ln.StrokeEndLineCap(muxm::PenLineCap::Round);
+        c.Children().Append(ln);
+    };
+    auto tri = [&](float x1, float y1, float x2, float y2, float x3, float y3) {
+        muxsh::Polygon pg;
+        pg.Points(muxm::PointCollection());
+        pg.Points().Append({(float)(x1 * k), (float)(y1 * k)});
+        pg.Points().Append({(float)(x2 * k), (float)(y2 * k)});
+        pg.Points().Append({(float)(x3 * k), (float)(y3 * k)});
+        pg.StrokeThickness(0.6);
+        pg.StrokeLineJoin(muxm::PenLineJoin::Round);
+        c.Children().Append(pg);
+    };
+    if (which == 0) line(4.9, 4.9, 9.1, 9.1), line(9.1, 4.9, 4.9, 9.1);
+    else if (which == 1) line(4.3, 7, 9.7, 7);
+    else tri(4.3f, 4.3f, 8.5f, 4.3f, 4.3f, 8.5f), tri(9.7f, 9.7f, 5.5f, 9.7f, 9.7f, 5.5f);
+    return c;
 }
 
-static void ColorGlyph(const mux::FrameworkElement& g, int which, uint32_t color) {
-    if (auto path = g.try_as<muxsh::Path>()) {
-        path.Stroke(Solid(color));
-        if (which == 2) path.Fill(Solid(color));
+static void ColorGlyph(const mux::FrameworkElement& g, int, uint32_t color) {
+    auto c = g.try_as<muxc::Panel>();
+    if (!c) return;
+    for (auto const& ch : c.Children()) {
+        if (auto ln = ch.try_as<muxsh::Line>()) ln.Stroke(Solid(color));
+        else if (auto pg = ch.try_as<muxsh::Polygon>()) pg.Fill(Solid(color)), pg.Stroke(Solid(color));
     }
 }
 
@@ -1357,6 +1430,300 @@ static void UpdateShadows() {
     if (on && t_lifted.size() != logged) {
         logged = t_lifted.size();
         Log("mac: shadows on %zu element(s)", logged);
+    }
+}
+
+// ---------------------------------------------------------------- glass buttons and address bar
+// Back / forward (joined into one pill with a hairline between, like Safari), reload, Downloads, Chat
+// and tab search become soft glass: a faint fill, a hairline outline, fully round, and a subtle shadow
+// that lifts them off the sidebar or toolbar. The selected tab gets the same hairline, and Dia's address
+// field becomes a frosted (blurred) pill. Settings > macOS Look > Toolbar > Glass buttons.
+
+struct GlassSaved {
+    winrt::weak_ref<mux::DependencyObject> obj;
+    mux::DependencyProperty dp{nullptr};
+    wf::IInspectable value{nullptr};
+};
+struct GlassLift {
+    winrt::weak_ref<mux::UIElement> el;
+    muxm::Shadow shadow{nullptr};
+    winrt::Windows::Foundation::Numerics::float3 translation{};
+};
+struct Glassed {
+    winrt::weak_ref<mux::FrameworkElement> el;
+    double h = -1;
+    bool dark = false;
+    int part = 0;  // 0 alone, 1 left half of a pair, 2 right half
+};
+static thread_local std::vector<GlassSaved> t_glassSaved;
+static thread_local std::vector<GlassLift> t_glassLifts;
+static thread_local std::vector<Glassed> t_glassed;
+
+static void GlassSet(const mux::DependencyObject& o, const mux::DependencyProperty& dp, const wf::IInspectable& v) {
+    bool saved = false;
+    for (auto& x : t_glassSaved)
+        if (x.dp == dp && x.obj.get() == o) saved = true;
+    if (!saved) t_glassSaved.push_back({winrt::make_weak(o), dp, LocalValue(o, dp)});
+    o.SetValue(dp, v);
+}
+static bool GlassHas(const mux::DependencyObject& o, const mux::DependencyProperty& dp) {
+    for (auto& x : t_glassSaved)
+        if (x.dp == dp && x.obj.get() == o) return true;
+    return false;
+}
+static void GlassRestore(const mux::DependencyObject& o) {  // (nullptr: everything)
+    for (auto it = t_glassSaved.begin(); it != t_glassSaved.end();) {
+        auto obj = it->obj.get();
+        if (o && obj != o) {
+            ++it;
+            continue;
+        }
+        if (obj) try {
+                PutBack(obj, it->dp, it->value);
+            } catch (...) {
+            }
+        it = t_glassSaved.erase(it);
+    }
+}
+static void GlassLiftUp(const mux::UIElement& el, float z) {
+    for (auto& l : t_glassLifts)
+        if (l.el.get() == el) return;
+    GlassLift l;
+    l.el = winrt::make_weak(el);
+    try {
+        l.shadow = el.Shadow();
+        l.translation = el.Translation();
+        el.Shadow(muxm::ThemeShadow());
+        el.Translation({l.translation.x, l.translation.y, l.translation.z + z});
+    } catch (...) {
+        return;
+    }
+    t_glassLifts.push_back(l);
+}
+static void GlassDrop(const mux::UIElement& el) {  // (nullptr: all)
+    for (auto it = t_glassLifts.begin(); it != t_glassLifts.end();) {
+        auto e = it->el.get();
+        if (el && e != el) {
+            ++it;
+            continue;
+        }
+        if (e) try {
+                e.Shadow(it->shadow);
+                e.Translation(it->translation);
+            } catch (...) {
+            }
+        it = t_glassLifts.erase(it);
+    }
+}
+
+// The four looks of a part that draws a box: its fill, outline color, outline width and corners.
+struct ChromeDps {
+    mux::DependencyProperty bg{nullptr}, brush{nullptr}, thick{nullptr}, radius{nullptr};
+};
+static bool ChromeOf(const mux::DependencyObject& d, ChromeDps& c) {
+    if (d.try_as<muxc::Border>())
+        c = {muxc::Border::BackgroundProperty(), muxc::Border::BorderBrushProperty(), muxc::Border::BorderThicknessProperty(),
+             muxc::Border::CornerRadiusProperty()};
+    else if (d.try_as<muxc::Grid>())
+        c = {muxc::Panel::BackgroundProperty(), muxc::Grid::BorderBrushProperty(), muxc::Grid::BorderThicknessProperty(),
+             muxc::Grid::CornerRadiusProperty()};
+    else if (d.try_as<muxc::ContentPresenter>())
+        c = {muxc::ContentPresenter::BackgroundProperty(), muxc::ContentPresenter::BorderBrushProperty(),
+             muxc::ContentPresenter::BorderThicknessProperty(), muxc::ContentPresenter::CornerRadiusProperty()};
+    else if (d.try_as<muxc::Control>())
+        c = {muxc::Control::BackgroundProperty(), muxc::Control::BorderBrushProperty(), muxc::Control::BorderThicknessProperty(),
+             muxc::Control::CornerRadiusProperty()};
+    else return false;
+    return true;
+}
+
+// What draws a button's box: the root of its template (falls back to the button's own properties).
+static mux::DependencyObject ButtonChrome(const muxc::Button& b) {
+    if (muxm::VisualTreeHelper::GetChildrenCount(b) > 0) {
+        auto root = muxm::VisualTreeHelper::GetChild(b, 0);
+        ChromeDps c;
+        if (ChromeOf(root, c)) return root;
+    }
+    return b;
+}
+
+static void PaintGlass(const mux::DependencyObject& chrome, double h, bool dark, int part, bool frosted) {
+    ChromeDps c;
+    if (!ChromeOf(chrome, c)) return;
+    double r = h / 2;
+    muxm::Brush fill{nullptr};
+    if (frosted) {
+        muxm::AcrylicBrush a;
+        a.TintColor(dark ? Color{255, 32, 32, 34} : Color{255, 255, 255, 255});
+        a.TintOpacity(dark ? 0.55 : 0.6);
+        a.TintLuminosityOpacity(wf::IReference<double>(dark ? 0.75 : 0.85));
+        a.FallbackColor(dark ? Color{255, 40, 40, 42} : Color{255, 246, 246, 246});
+        fill = a;
+    } else {
+        fill = Solid(dark ? 0x1CFFFFFF : 0xCCFFFFFF);  // (dark: faint glass; light: frosted white)
+    }
+    GlassSet(chrome, c.bg, fill);
+    GlassSet(chrome, c.brush, Solid(dark ? 0x2EFFFFFF : 0x17000000));
+    mux::Thickness t{1, 1, 1, 1};
+    mux::CornerRadius cr{r, r, r, r};
+    if (part == 1) t = {1, 1, 0, 1}, cr = {r, 0, 0, r};
+    if (part == 2) cr = {0, r, r, 0};  // (its left edge is the hairline between the two)
+    GlassSet(chrome, c.thick, winrt::box_value(t));
+    GlassSet(chrome, c.radius, winrt::box_value(cr));
+}
+
+static muxc::Button VisibleButton(const wchar_t* name, const mux::XamlRoot& root = nullptr) {
+    muxc::Button pick{nullptr};
+    for (auto h : Nodes(name)) {
+        auto b = Obj<muxc::Button>(h);
+        if (!b || !b.XamlRoot() || (root && b.XamlRoot() != root) || b.ActualWidth() <= 0 || b.ActualHeight() <= 0 || !Shown(b)) continue;
+        pick = b;
+        break;
+    }
+    return pick;
+}
+
+static void UpdateGlassButtons() {
+    bool on = MacOn(L"macGlassButtons");
+    std::erase_if(t_glassed, [](const Glassed& g) { return !g.el.get(); });
+    std::erase_if(t_glassSaved, [](const GlassSaved& s) { return !s.obj.get(); });
+    std::erase_if(t_glassLifts, [](const GlassLift& l) { return !l.el.get(); });
+    if (!on) {
+        if (!t_glassed.empty() || !t_glassSaved.empty()) {
+            GlassRestore(nullptr);
+            GlassDrop(nullptr);
+            t_glassed.clear();
+        }
+        return;
+    }
+    // What should be glass right now: (element, part, frosted, lift).
+    struct Want {
+        mux::FrameworkElement el;
+        int part;
+        bool frosted;
+        float z;
+    };
+    std::vector<Want> want;
+    auto add = [&](const mux::FrameworkElement& el, int part, bool frosted, float z) {
+        if (!el) return;
+        for (auto& w : want)
+            if (w.el == el) return;
+        want.push_back({el, part, frosted, z});
+    };
+    // Back and forward: one pill when they sit side by side.
+    for (auto h : Nodes(L"BackButton")) {
+        auto back = Obj<muxc::Button>(h);
+        if (!back || !back.XamlRoot() || back.ActualWidth() <= 0 || !Shown(back)) continue;
+        auto fwd = VisibleButton(L"ForwardButton", back.XamlRoot());
+        bool paired = false;
+        if (fwd && muxm::VisualTreeHelper::GetParent(fwd) == muxm::VisualTreeHelper::GetParent(back)) {
+            auto a = back.TransformToVisual(nullptr).TransformPoint({0, 0});
+            auto b = fwd.TransformToVisual(nullptr).TransformPoint({0, 0});
+            double gap = b.X - (a.X + back.ActualWidth());
+            if (gap > -1 && gap < 12 && std::abs(a.Y - b.Y) < 2) {
+                paired = true;
+                if (gap > 0.5 && !GlassHas(fwd, mux::FrameworkElement::MarginProperty())) {
+                    auto m = fwd.Margin();
+                    GlassSet(fwd, mux::FrameworkElement::MarginProperty(), winrt::box_value(mux::Thickness{m.Left - gap, m.Top, m.Right, m.Bottom}));
+                }
+                add(back, 1, false, 6);
+                add(fwd, 2, false, 6);
+            }
+        }
+        if (!paired) {
+            add(back, 0, false, 6);
+            if (fwd) add(fwd, 0, false, 6);
+        }
+    }
+    for (auto name : {L"ReloadButton", L"diatweaksMacDownloads", L"diatweaksMacChat", L"OverflowButton", L"ChatButton", L"diatweaksMacNav"})
+        for (auto h : Nodes(name)) {
+            auto b = Obj<muxc::Button>(h);
+            if (b && b.XamlRoot() && b.ActualWidth() > 0 && b.ActualHeight() > 0 && Shown(b)) add(b, 0, false, 6);
+        }
+    // Dia's address field: a frosted pill.
+    for (auto h : Nodes(L"AssistantBarHost")) {
+        auto host = Obj<mux::FrameworkElement>(h);
+        if (!host || !host.XamlRoot() || host.ActualWidth() < 120 || host.ActualHeight() <= 0 || !Shown(host)) continue;
+        add(host, 0, true, 8);
+    }
+    // Drop what's no longer wanted.
+    for (auto it = t_glassed.begin(); it != t_glassed.end();) {
+        auto el = it->el.get();
+        bool keep = false;
+        for (auto& w : want)
+            if (w.el == el) keep = true;
+        if (!keep && el) {
+            if (auto b = el.try_as<muxc::Button>()) GlassRestore(ButtonChrome(b));
+            else GlassRestore(el);
+            GlassRestore(el);
+            GlassDrop(el);
+        }
+        if (!keep) it = t_glassed.erase(it);
+        else ++it;
+    }
+    // Paint the new ones (and repaint on a size or theme change).
+    for (auto& w : want) {
+        Glassed* g = nullptr;
+        for (auto& x : t_glassed)
+            if (x.el.get() == w.el) g = &x;
+        double h = w.el.ActualHeight();
+        bool dark = w.el.ActualTheme() == mux::ElementTheme::Dark;
+        if (g && std::abs(g->h - h) < 0.5 && g->dark == dark && g->part == w.part) continue;
+        try {
+            mux::DependencyObject chrome = w.el;
+            if (auto b = w.el.try_as<muxc::Button>()) chrome = ButtonChrome(b);
+            else if (ChromeDps c; !ChromeOf(w.el, c)) {  // (the address field: its first box that fills it)
+                chrome = FindIn(w.el, [&](const mux::DependencyObject& d) {
+                    auto fe = d.try_as<mux::FrameworkElement>();
+                    ChromeDps cc;
+                    return fe && ChromeOf(d, cc) && fe.ActualWidth() >= 0.9 * w.el.ActualWidth() && fe.ActualHeight() >= 0.8 * h;
+                });
+                if (!chrome) continue;
+            }
+            PaintGlass(chrome, h, dark, w.part, w.frosted);
+            if (MacOn(L"macShadows")) GlassLiftUp(w.el, w.z);
+        } catch (winrt::hresult_error const& e) {
+            static int told = 0;
+            if (told++ < 3) Log("mac: glass couldn't be applied to %s (0x%08lx)", U8(std::wstring(w.el.Name())).c_str(), (unsigned long)e.code());
+            continue;
+        }
+        if (g) g->h = h, g->dark = dark, g->part = w.part;
+        else t_glassed.push_back({winrt::make_weak(w.el), h, dark, w.part});
+    }
+}
+
+// The selected tab: a hairline around it, the same as the buttons.
+static thread_local std::vector<winrt::weak_ref<mux::DependencyObject>> t_tabOutlined;
+static void UpdateTabOutline() {
+    std::vector<mux::UIElement> tabs;
+    if (MacOn(L"macGlassButtons")) SelectedTabs(tabs);
+    for (auto it = t_tabOutlined.begin(); it != t_tabOutlined.end();) {
+        auto o = it->get();
+        bool keep = false;
+        for (auto& t : tabs)
+            if (o && t == o) keep = true;
+        if (!keep) {
+            if (o) GlassRestore(o);
+            it = t_tabOutlined.erase(it);
+        } else
+            ++it;
+    }
+    for (auto& t : tabs) {
+        bool known = false;
+        for (auto& w : t_tabOutlined)
+            if (w.get() == t) known = true;
+        if (known) continue;
+        ChromeDps c;
+        if (!ChromeOf(t, c)) continue;
+        auto fe = t.try_as<mux::FrameworkElement>();
+        bool dark = fe && fe.ActualTheme() == mux::ElementTheme::Dark;
+        try {
+            GlassSet(t, c.brush, Solid(dark ? 0x2EFFFFFF : 0x17000000));
+            GlassSet(t, c.thick, winrt::box_value(mux::Thickness{1, 1, 1, 1}));
+        } catch (...) {
+            continue;
+        }
+        t_tabOutlined.push_back(winrt::make_weak(mux::DependencyObject(t)));
     }
 }
 
@@ -3172,6 +3539,10 @@ void Mac_Tick() {
         Stage("chat icon", [] { UpdateChatIcon(); });
         Stage("shadows", [] { UpdateShadows(); });
         Stage("glass", [] { UpdateCommandBarGlass(); });
+        Stage("glass buttons", [] {
+            UpdateGlassButtons();
+            UpdateTabOutline();
+        });
         Stage("smooth corners", [] {
             if (MacOn(L"macSmoothCorners")) UpdateSmoothAll();
         });
