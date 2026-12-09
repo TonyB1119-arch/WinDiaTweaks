@@ -34,6 +34,7 @@
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.Input.h>
+#include <winrt/Microsoft.UI.Input.h>
 #include <winrt/Microsoft.UI.Xaml.Markup.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Microsoft.UI.Xaml.Shapes.h>
@@ -203,7 +204,7 @@ struct Light {
     winrt::weak_ref<muxc::Button> button;
     winrt::weak_ref<muxc::Border> dot;  // a 12 px round border (the same kind of element Dia draws its own buttons with)
     winrt::weak_ref<mux::FrameworkElement> glyph;  // ×, − or the full-screen triangles (shown while the pointer is over the row)
-    winrt::weak_ref<mux::FrameworkElement> shine;
+    winrt::weak_ref<muxc::Border> shine;
     LightColors colors;
     bool glyphShown = false;
     bool dragging = false;  // pressed, and the pointer is pulling it (it stretches after the pointer)
